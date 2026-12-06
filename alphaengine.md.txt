@@ -1,0 +1,2588 @@
+# How the China A-share monitor was built
+
+This document is the build log for `ashare_alpha/`: the data layer, the paper
+rotation engine, the HTTP server, and the gold "A-SHARE ENGINE" dashboard. It is
+the same visual system as `fable52_loop/`, rebuilt around China A-share data and
+A-share trading rules.
+
+Paper only. No key, no order signing, no money moves.
+
+This document is self-contained: the complete source for every file is embedded in the "Complete source" section, followed by a fresh-machine rebuild guide, a source manifest, and a prompt for another model.
+
+---
+
+## 1. What the page is
+
+A live-ish monitor for the China A-share market with a transparent paper
+strategy attached:
+
+- six indices and six liquid ETFs;
+- real quotes from Sina, real daily bars from Tencent;
+- a 20-day momentum rotation paper account with one ETF or cash;
+- T+1 settlement, 100-share lots, A-share costs;
+- a fast replay of 220 sessions to show what the strategy actually did;
+- a risk gate that flags a drawdown breach.
+
+It is a monitor, not an execution system. The strategy is deliberately simple so
+every result can be explained by the data and the rules.
+
+```
+        Sina quotes (GBK)          Tencent daily bars
+        hq.sinajs.cn              web.ifzq.gtimg.cn
+              |                          |
+              +------------+-------------+
+                           v
+                      market.py
+        quotes 鈥  history 鈥  candles 鈥  session 鈥  snapshot
+                           |
+                           v
+                      paper.py
+       20d momentum 鈥  MA20 鈥  top-1/cash 鈥  T+1 鈥  lots 鈥  fees
+       replay frames 鈥  live mark
+                           |
+                           v
+                      server.py
+        /api/snapshot   /api/live
+        /api/play       /api/play/stop   /api/refresh
+                           |
+                           v
+                      index.html
+       gold terminal 鈥  red-up/green-down 鈥  canvas network
+```
+
+---
+
+## 2. File map
+
+| File | Role |
+|---|---|
+| `market.py` | Sina realtime quotes, Tencent daily bars, cache, session clock. |
+| `paper.py` | Rotation strategy, T+1 execution, lots, fees, 220-day replay. |
+| `server.py` | Stdlib HTTP server, snapshot cache, live marking, playback. |
+| `index.html` | Single-file dashboard: CSS, canvas network, equity, polling. |
+| `data/` | Cached daily bars, one JSON per symbol. |
+| `README.md` | Short operator guide. |
+
+No dependencies beyond Python 3.10+ (stdlib `urllib`, `json`, `zoneinfo`).
+
+---
+
+## 3. Data-source selection
+
+The first attempt was Eastmoney through AkShare. It failed from this host:
+
+```
+ak.stock_zh_a_spot_em()
+ConnectionError: Remote end closed connection without response
+```
+
+Direct Eastmoney calls also returned `rc: 102` / `data: null`. The host is not on
+a China network and the endpoint rejects it.
+
+Working sources:
+
+| Source | Endpoint | Result |
+|---|---|---|
+| Sina quotes | `https://hq.sinajs.cn/list=...` with `Referer: https://finance.sina.com.cn` | GBK text, one batch request for all symbols |
+| Sina history | via AkShare `stock_zh_index_daily` / `fund_etf_hist_sina` | works, but downloads full history |
+| Tencent daily | `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=SYM,day,,,N,qfq` | JSON, limited rows, fast |
+| Sina intraday | `CN_MarketDataService.getKLineData` | 5-minute bars, not used in the final page |
+
+Final choice: **Sina for quotes, Tencent for daily bars**. It is two providers,
+but each is good at one job: Sina is a cheap real-time batch, Tencent returns a
+bounded daily history with one request per symbol.
+
+---
+
+## 4. Layer 1 鈥  `market.py`
+
+### 4.1 Universe
+
+```python
+INDICES = [
+    ("SH COMP", "sh000001", "涓婅瘉鎸囨暟"),
+    ("SZ COMP", "sz399001", "娣辫瘉鎴愭寚"),
+    ("CHINEXT", "sz399006", "鍒涗笟鏉挎寚"),
+    ("CSI 300", "sh000300", "娌繁300"),
+    ("STAR 50", "sh000688", "绉戝垱50"),
+    ("CSI 500", "sh000905", "涓瘉500"),
+]
+
+ETFS = [
+    ("CSI300", "sh510300", "娌繁300ETF"),
+    ("CSI500", "sh510500", "涓瘉500ETF"),
+    ("CHINEXT", "sz159915", "鍒涗笟鏉縀TF"),
+    ("STAR50", "sh588000", "绉戝垱50ETF"),
+    ("BROKERS", "sh512880", "璇佸埜ETF"),
+    ("GOLD", "sh518880", "榛勯噾ETF"),
+]
+```
+
+The six ETFs are the tradable rotation universe. The indices are context, not
+tradable instruments.
+
+### 4.2 Realtime quotes
+
+One request for all 12 symbols:
+
+```
+https://hq.sinajs.cn/list=sh000001,sz399001,...,sh518880
+Headers: Referer: https://finance.sina.com.cn
+         User-Agent: Mozilla/5.0
+Decode: GBK
+```
+
+Each line is:
+
+```
+var hq_str_sh000001="name,open,prev_close,last,high,low,bid,ask,volume,amount,...,date,time,00";
+```
+
+Fields used:
+
+| Index | Meaning |
+|---|---|
+| 0 | name (GBK) |
+| 1 | open |
+| 2 | previous close |
+| 3 | last |
+| 4 | high |
+| 5 | low |
+| 8 | volume |
+| 9 | amount (CNY) |
+| 30 | date |
+| 31 | time |
+
+If `last == 0` (pre-open/suspended), fall back to the previous close.
+
+Day change:
+
+```
+chg = (last / prev_close - 1) * 100
+```
+
+### 4.3 Daily history
+
+One request per symbol:
+
+```
+https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh510300,day,,,320,qfq
+```
+
+The payload contains `data[sym]["qfqday"]` or `data[sym]["day"]`. Each row is:
+
+```
+[date, open, close, high, low, volume]
+```
+
+Normalised to:
+
+```python
+{"t": "YYYY-MM-DD", "o": float, "c": float, "h": float, "l": float, "v": float}
+```
+
+Cached in `data/{sym}.json` for 1,800 seconds. Daily bars do not change intraday,
+so 30 minutes is conservative.
+
+### 4.4 `candles(sym, quote=...)`
+
+`history()` returns completed bars. For the tape and sparkline, `candles()` adds
+today's live quote as a bar if the market has traded:
+
+- if the last bar is today, replace it with the live bar;
+- if the last bar is older, append the live bar.
+
+The strategy does **not** use this live bar. It uses `history()` with the guard
+described in section 6.
+
+### 4.5 Session clock
+
+`session()` uses `zoneinfo.ZoneInfo("Asia/Shanghai")`:
+
+```
+09:15鈥 09:30  PRE-OPEN
+09:30鈥 11:30  OPEN
+11:30鈥 13:00  LUNCH
+13:00鈥 15:00  OPEN
+otherwise    CLOSED
+weekends     CLOSED
+```
+
+It returns:
+
+```json
+{"open": false, "label": "CLOSED", "next": "OPEN MON 09:30",
+ "now": "2026-12-06 18:53:33", "weekday": 6}
+```
+
+There is no holiday calendar. On a holiday the quotes simply stay at the last
+close and the page shows `CLOSED`. That is a documented limitation, not a bug.
+
+### 4.6 `snapshot()`
+
+Returns one row per symbol:
+
+```json
+{
+  "label": "SH COMP", "sym": "sh000001", "cn": "涓婅瘉鎸囨暟",
+  "px": 3618.689, "chg": -1.24, "open": 3685.622, "prev": 3664.021,
+  "high": 3685.622, "low": 3607.62, "amount": 934160268200,
+  "time": "15:35:57", "date": "2026-12-04",
+  "spark": [3610.1, 3618.6],
+  "history": [{"t": "2026-12-04", "o": 3685.6, "c": 3618.7,
+               "h": 3685.6, "l": 3607.6, "v": 538890760}]
+}
+```
+
+`history` is used by the paper engine; `spark` by the tape.
+
+---
+
+## 5. Layer 2 鈥  `paper.py`
+
+### 5.1 Constants
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| `START` | 楼500,000 | paper capital |
+| `LOOKBACK` | 20 days | momentum and MA window |
+| `LOT` | 100 | A-share board lot |
+| `COMMISSION` | 0.00025 | 2.5 bp per side |
+| `MIN_COMMISSION` | 楼5 | minimum per side |
+| `SLIP` | 0.0005 | 5 bp adverse fill |
+| `STAMP_DUTY` | 0 | ETFs are exempt |
+| Shorting | off | long-only |
+| Leverage | 1脳 | cash only |
+
+### 5.2 Signal
+
+At the close of day `d`, for each ETF with at least 20 prior bars:
+
+```
+mom = close[d] / close[d-20] - 1
+ma  = mean(close[d-19 .. d])
+eligible = mom > 0 and close[d] > ma
+target = argmax(mom) over eligible, or None (cash)
+```
+
+The target is stored as `pending` and executed at the **next day's open**. This
+is the key no-lookahead rule and the reason T+1 is respected: a position bought
+at the open of day `d` can only be sold at the open of `d+1` or later.
+
+### 5.3 Execution
+
+At the start of each day `d`, execute the previous close's `pending` target:
+
+Sell the current holding:
+
+```
+fill = open[d] * (1 - SLIP)
+proceeds = fill * units
+fee = max(5, proceeds * 0.00025)
+cash += proceeds - fee
+pnl = (fill - entry) * units - sell_fee - buy_fee
+```
+
+Buy the target:
+
+```
+fill = open[d] * (1 + SLIP)
+units = floor((cash * 0.98) / (fill * 100)) * 100
+fee = max(5, units * fill * 0.00025)
+cash -= units * fill + fee
+```
+
+The 2% cash buffer covers fees and avoids a negative balance.
+
+### 5.4 Mark and frames
+
+At the close:
+
+```
+equity = cash + holding.units * close[d]
+peak = max(peak, equity)
+dd = (peak - equity) / peak
+curve.append([d, equity])
+```
+
+Each replay day produces a frame:
+
+```json
+{
+  "t": "2026-05-19",
+  "equity": 561370.12,
+  "cash": 9238.02,
+  "pnl": 61370.12,
+  "pnl_pct": 12.27,
+  "dd_pct": 0.0,
+  "positions": [{"sym": "sh588000", "units": 295100,
+                 "entry": 1.553, "px": 1.871, "upnl": 93793}],
+  "holding": "sh588000",
+  "target": "sh588000",
+  "tape": [{"rank": 1, "label": "STAR50", "px": 1.871,
+            "chg": 3.77, "mom": 24.9, "above": true, "held": true}],
+  "fills": 27,
+  "trades": 13,
+  "wins": 5,
+  "losses": 8,
+  "win_rate": 38.5,
+  "last_fill": {...},
+  "fill_log": [...]
+}
+```
+
+The 220 frames are kept in memory by the server. They are not persisted; the
+paper account is a deterministic replay, rebuilt on every server start.
+
+### 5.5 Live marking
+
+`live_mark(snap, rows)` takes the last replay frame and updates it with quotes:
+
+- mark each position at the live price;
+- recompute value, unrealised PnL and allocation;
+- recompute equity, total PnL and drawdown from the peak;
+- append the live price to each ETF sparkline;
+- keep the momentum, MA20 and target from the last completed close.
+
+That is the difference between the page's paper account and a real broker
+account: the strategy signal only changes after a completed session, while the
+marks move with the market.
+
+### 5.6 Current result
+
+On the snapshot used while building:
+
+```
+220 sessions: 2026-01-08 .. 2026-12-04
+equity 楼457,670.77
+pnl    -楼42,329.23   (-8.47%)
+max dd 23.57%
+fills 57 路 28 round trips 路 win 32.1%
+holding STAR50
+```
+
+The 20% drawdown gate is breached. The dashboard shows that in red. This is not
+hidden or rounded away.
+
+---
+
+## 6. The intraday lookahead guard
+
+Tencent's daily endpoint can include today's partial bar while the market is
+open. If `paper.build()` used it, the strategy would see today's intraday close
+as if it were a finished daily close.
+
+The fix is in `server.base()`:
+
+```python
+s = market.session()
+if s["label"] != "CLOSED":
+    today = s["now"][:10]
+    for r in rows:
+        r["history"] = [b for b in r["history"] if b["t"] < today]
+```
+
+- pre-open/lunch/open: today's bar is removed; the last completed close is
+  yesterday; the live quote only marks the account.
+- after 15:00: the label is `CLOSED`, today's bar is kept, and the new close is
+  used for tomorrow's signal.
+
+Without this guard, the replay would repaint during the session.
+
+---
+
+## 7. Layer 3 鈥  `server.py`
+
+### 7.1 Cache and base snapshot
+
+`base()` builds once:
+
+```python
+rows = market.snapshot()
+# intraday guard
+BASE = {"rows": rows, "paper": paper.build(rows), "built": time.time()}
+```
+
+`POST /api/refresh` clears `BASE` and rebuilds it. Use it after the close or on a
+new trading day.
+
+### 7.2 Routes
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/` | `index.html` |
+| GET | `/api/snapshot` | Full page payload |
+| GET | `/api/live` | Live quotes or current replay frame |
+| POST | `/api/play` | Start 220-frame replay |
+| POST | `/api/play/stop` | Stop and return the live account |
+| POST | `/api/refresh` | Rebuild history + paper account |
+
+All responses: `Cache-Control: no-store`.
+
+### 7.3 Payload
+
+```json
+{
+  "session": {"open": false, "label": "CLOSED", "next": "OPEN MON 09:30"},
+  "indices": [{"label": "SH COMP", "px": 3618.689, "chg": -1.24, "spark": []}],
+  "etfs": [{"rank": 1, "label": "STAR50", "px": 1.442,
+            "chg": -1.17, "mom": 8.75, "above": true,
+            "held": true, "units": 311000}],
+  "paper": {
+    "start": 500000, "equity": 457670.77, "cash": 9208.77,
+    "pnl": -42329.23, "pnl_pct": -8.47, "dd_pct": 23.57,
+    "fills": 57, "trades": 28, "wins": 9, "losses": 19,
+    "win_rate": 32.1, "holding": "sh588000", "target": "sh588000",
+    "positions": [], "fill_log": [], "curve": []
+  },
+  "curve": [["2026-01-08", 500000.0]],
+  "breadth": {"up": 0, "down": 6, "above": 2, "total": 6, "avg": -2.4},
+  "built": 0,
+  "max_dd": 20.0
+}
+```
+
+`pack()` is the single place that shapes the payload so live and replay share the
+frontend contract.
+
+### 7.4 Live payload
+
+`payload()`:
+
+1. `base()` (cached rows + paper).
+2. `market.quotes()` (one request).
+3. Merge quotes into the base rows.
+4. `paper.live_mark(base.paper, rows)`.
+5. `pack(...)`.
+
+The server does **not** refetch history on every live poll.
+
+### 7.5 Replay payload
+
+`start_play()` sets `PLAY.frames` from `base.paper.frames` and starts a daemon
+thread:
+
+```
+every 0.12s: i += 1
+at the end: sleep 2.5s, i = 0
+```
+
+`frame_payload()` takes frame `i`, slices the curve to `i+1`, adds
+`mode:"replay"`, `playing`, `progress`, `start`, `params`, and builds the
+indices **at the frame date**:
+
+```python
+index_rows_at(rows, fr["t"])
+```
+
+This keeps indices, ETFs, breadth and the session date consistent during
+playback. Without it, the tape mixed today's live indices with a historical ETF
+frame.
+
+### 7.6 Session clock on the server vs browser
+
+The server computes the authoritative session label and next event. The browser
+also shows a live Asia/Shanghai clock with `Intl.DateTimeFormat` for the seconds,
+but does not re-derive the session.
+
+---
+
+## 8. Layer 4 鈥  `index.html`
+
+### 8.1 Layout
+
+```
+header     title, SH/SZ/CHINEXT, paper PnL, max DD, session pill, clock
+tabs       6 ETFs: rank, price, 20d momentum, HELD marker
+left       live tape (indices + ETFs), paper execution log
+center     sector rotation network, paper equity + PLAY/STOP/REFRESH
+right      selected ETF, A-share risk gate, strategy, signal
+footer     ticker
+```
+
+### 8.2 Colour convention
+
+A-share convention is the opposite of the Western one:
+
+- **red = up**, **green = down**;
+- positive paper PnL is red;
+- negative paper PnL is green;
+- the risk gate's `BREACH` uses the red danger colour.
+
+`cls(x)` returns `up` for `x >= 0` and `down` otherwise. The legend
+`绾㈡定缁胯穼 路 red = up 路 green = down` is shown in the network footer.
+
+### 8.3 Tape
+
+`renderTape()` has two lists:
+
+- indices: label, Chinese name, price, day change, 60-session sparkline;
+- ETFs: label, above/below MA20, price, day change, 20d momentum, rank/held units.
+
+The sparkline is a tiny inline SVG polyline, no chart library.
+
+### 8.4 Network
+
+`drawNet()`:
+
+- centre core `A-SHARE`;
+- six ETF nodes on a ring, top = rank 1, slow rotation;
+- spokes from the core, thickness/alpha by momentum;
+- neighbour chords;
+- gold = held, red = eligible, dim = below MA20;
+- pulses run from the core to the held/top node;
+- a radar sweep;
+- labels show rank, ticker, momentum;
+- hover/click uses the projected node positions.
+
+The render loop schedules itself at the top. This is the same cold-load fix as
+the crypto page: never return before `requestAnimationFrame` is re-armed.
+
+### 8.5 Equity
+
+`drawEq()` converts the curve to percent from `paper.start`:
+
+```
+pct = (equity / 500000 - 1) * 100
+```
+
+It draws a zero line, three horizontal grid lines, the gold line, the last point
+and the last return. During replay the server sends the curve sliced to the
+current frame, so the chart grows in step with the tape.
+
+### 8.6 Polling and controls
+
+| Signal | Interval |
+|---|---|
+| `/api/live` | 5s normal, 130ms during replay |
+| `/api/snapshot` | once at load |
+
+Controls:
+
+- **PLAY 220D** 鈥  POST `/api/play`, switch to fast polling.
+- **STOP** 鈥  POST `/api/play/stop`, return to the live account.
+- **REFRESH** 鈥  stop playback, POST `/api/refresh`, reload.
+
+`PLAY` is hidden during replay; `STOP` is shown instead. The session pill changes
+from `CLOSED`/`OPEN` to `REPLAY` and the date becomes the replay date.
+
+### 8.7 Responsive layout
+
+At 鈮 1100px the main grid becomes two columns and the right column moves below.
+At 鈮 700px everything stacks and the tabs become two columns. Verified at 820px
+and 1500px.
+
+---
+
+## 9. Build sequence
+
+### Step 1 鈥  test the data before writing anything else
+
+```bash
+python3 -c "import akshare; ..."
+curl hq.sinajs.cn ...
+curl web.ifzq.gtimg.cn ...
+```
+
+Result: Eastmoney/AkShare full-market snapshot failed; Sina and Tencent worked.
+The build pivoted immediately instead of writing code against a dead endpoint.
+
+### Step 2 鈥  `market.py`
+
+1. Normalise Sina's GBK response.
+2. Parse the field indices.
+3. Add Tencent daily history with a 30-minute cache.
+4. Add the Asia/Shanghai session clock.
+5. Add `snapshot()` with history and spark.
+
+### Step 3 鈥  `paper.py`
+
+1. Align the six ETFs on the CSI300 ETF calendar.
+2. Compute 20-day momentum and MA20.
+3. Queue the target at the close; execute at the next open.
+4. Enforce 100-share lots, commission, slippage, T+1.
+5. Record fills, round trips, equity curve.
+6. Record one frame per day for playback.
+7. Add `live_mark()` for quotes.
+
+### Step 4 鈥  `server.py`
+
+1. Cache the base replay.
+2. Serve `index.html`.
+3. `pack()` the payload.
+4. Add `/api/live` with `live_mark`.
+5. Add the replay player and historical indices.
+6. Add `/api/refresh`.
+7. Add the intraday lookahead guard.
+
+### Step 5 鈥  `index.html`
+
+Start from the gold CSS of the crypto dashboard, then replace the content:
+
+- 7 knob tabs -> 6 ETF tabs;
+- mutation network -> ETF rotation ring;
+- crypto tape -> indices + ETFs;
+- mutation log -> paper fills;
+- hash-based risk gate -> T+1/lot/leverage/drawdown gate;
+- red/green convention flipped for China.
+
+### Step 6 鈥  verify with a real browser
+
+- load at 1500脳1100 and 820脳1400;
+- confirm the canvas has real pixels;
+- click a tab, a node, PLAY, STOP, REFRESH;
+- check the console for JS errors;
+- confirm the replay date, indices and ETFs are from the same day.
+
+### Step 7 鈥  fix layout
+
+The first version pushed the equity panel below the fold because 40 log rows
+made the left column tall. Fixed by capping the log panel at 300px with internal
+scroll and showing the newest fills first.
+
+### Step 8 鈥  fix replay consistency
+
+- indices were live while ETFs were historical;
+- frames lacked `win_rate`, `dd_pct`, `params`, `start`;
+- `trades` was a list in frames but a number in the final snapshot.
+
+All three were fixed in `paper.py` / `server.py` so the page has one contract for
+live and replay.
+
+---
+
+## 10. Verification
+
+Data:
+
+```bash
+python3 market.py
+# session CLOSED / OPEN MON 09:30
+# SH COMP 3618.689 -1.24% ...
+```
+
+Paper:
+
+```bash
+python3 paper.py
+# equity 457,670.77  pnl -42,329.23 (-8.47%)  dd 23.57%
+# holding sh588000 target sh588000
+# 57 fills, 28 round trips, win 32.1%
+```
+
+API:
+
+```bash
+curl -s localhost:8422/api/snapshot | python3 -m json.tool | head
+curl -s localhost:8422/api/live      | python3 -m json.tool | head
+curl -s -X POST localhost:8422/api/play
+curl -s -X POST localhost:8422/api/play/stop
+curl -s -X POST localhost:8422/api/refresh
+```
+
+Browser:
+
+- Playwright + headless Chrome at 1500px and 820px;
+- `#net` pixel count > 30,000 (proves the canvas drew);
+- `netPos.length == 6`;
+- no `pageerror`;
+- replay progress, `hPnl`, account bar and log all change during PLAY;
+- STOP returns to the live account and the `CLOSED` session pill.
+
+---
+
+## 11. Debugging log
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Eastmoney returned `rc:102` / empty | host blocked / remote closed | switched to Sina quotes + Tencent bars |
+| Page `networkidle` timed out in tests | 130ms polling never idles | wait for `domcontentloaded` + timeout |
+| Indices live while ETFs historical | replay payload used current indices | `index_rows_at(rows, frame_date)` |
+| Replay account showed 0% win / NaN fees | frames lacked `win_rate`, `dd_pct`, `params`, `start` | added fields in frames / `frame_payload` |
+| Round trips printed a JSON array | frames stored `trades` as a list, final as a count | unified on `trades` count + `last_trades` |
+| Equity panel below the fold | 40 log rows made the left column tall | cap log at 300px, reverse fills |
+| Selected tab did not match row | read `S` between frames in a test | verified tape + detail from the same payload |
+| PLAY hidden on a fresh load | server left in replay mode from a previous session | STOP before reload; the page reflects the server state |
+| Today's partial bar used as a close | Tencent returns the in-progress daily bar | exclude today's bar unless `session.label == "CLOSED"` |
+
+---
+
+## 12. Current result and honesty
+
+```
+equity   楼457,670.77
+pnl      -楼42,329.23   (-8.47%)
+max dd   23.57%  >  20% gate  -> BREACH
+fills    57
+round trips 28
+win rate 32.1%
+holding  STAR50
+```
+
+The strategy is a baseline, not a recommendation. The gate is doing its job: it
+flags the drawdown breach instead of hiding it. The replay exists to show the
+trades, not to imply future returns.
+
+---
+
+## 13. Runbook
+
+```bash
+cd ashare_alpha
+
+python3 market.py        # data check
+python3 paper.py         # paper result in the terminal
+python3 server.py        # http://127.0.0.1:8422
+# lan: http://<host-ip>:8422
+
+# override
+ASHARE_PORT=8500 python3 server.py
+ASHARE_HOST=127.0.0.1 python3 server.py
+```
+
+After a new close, press **REFRESH** or POST `/api/refresh`. To reset the paper
+account, restart the server (the replay is deterministic) or refresh.
+
+---
+
+## 14. Limits
+
+- **No orders.** No broker key, no signing, no live execution.
+- **No full-market breadth.** Eastmoney's all-A snapshot is blocked from this
+  host; breadth is the watchlist.
+- **No holiday calendar.** Weekday + hours only; holidays show `CLOSED` and the
+  last close.
+- **Daily signal.** Intraday prices only mark the account; no intraday
+  rebalance.
+- **Data can be delayed.** Sina/Tencent public endpoints are not an exchange
+  feed.
+- **One sample.** The 220-day replay is not proof of an edge. The drawdown
+  breach is a warning, not a detail.
+- **ETF costs.** 2.5 bp commission, 楼5 minimum, 5 bp slippage, 0% stamp duty
+  (ETF exempt). A stock strategy would need stamp duty and 10%/20% limits.
+- **Red = up, green = down.** This is intentional and differs from the crypto
+  page.
+
+---
+
+## 15. Reconstruction checklist
+
+1. Test the data endpoints from the target host before writing the app.
+2. Normalise quotes behind one function; batch them.
+3. Cache daily bars; never refetch history on every poll.
+4. Build the paper replay first, with T+1 and lots, before the UI.
+5. Keep the signal on completed daily bars only; add the intraday guard.
+6. Emit one frame per day with every field the UI needs.
+7. Make the payload identical for live and replay; only the source changes.
+8. Slice index history to the replay date so the tape stays in one time.
+9. Cap long log panels; let them scroll instead of stretching the page.
+10. Schedule the canvas animation before any early return.
+11. Verify cold load, replay, stop, refresh, and a narrow viewport.
+12. Show the drawdown breach; do not round it away.
+
+## Complete source (authoritative)
+
+The blocks below are the exact files used to build and verify this page.
+Copy them verbatim. Do not refactor, rename, reformat, or add dependencies.
+
+### `market.py`
+
+````python
+"""China A-share data: Sina realtime quotes, Tencent daily candles.
+
+Public endpoints, no key. Quotes are GBK; names are decoded. History is cached
+in data/ so a dashboard restart does not hammer the endpoints.
+
+Index and ETF symbols use the exchange prefix: sh000001, sz399001, sh510300...
+"""
+
+import json
+import re
+import time
+import urllib.request
+from datetime import datetime, time as dtime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+CACHE = HERE / "data"
+TZ = ZoneInfo("Asia/Shanghai")
+HIST_TTL = 1800.0          # seconds; daily bars do not change intraday
+
+INDICES = [
+    ("SH COMP", "sh000001", "涓婅瘉鎸囨暟"),
+    ("SZ COMP", "sz399001", "娣辫瘉鎴愭寚"),
+    ("CHINEXT", "sz399006", "鍒涗笟鏉挎寚"),
+    ("CSI 300", "sh000300", "娌繁300"),
+    ("STAR 50", "sh000688", "绉戝垱50"),
+    ("CSI 500", "sh000905", "涓瘉500"),
+]
+
+ETFS = [
+    ("CSI300", "sh510300", "娌繁300ETF"),
+    ("CSI500", "sh510500", "涓瘉500ETF"),
+    ("CHINEXT", "sz159915", "鍒涗笟鏉縀TF"),
+    ("STAR50", "sh588000", "绉戝垱50ETF"),
+    ("BROKERS", "sh512880", "璇佸埜ETF"),
+    ("GOLD", "sh518880", "榛勯噾ETF"),
+]
+
+UNIVERSE = INDICES + ETFS
+
+
+def _get(url, headers=None, timeout=15, encoding="utf-8"):
+    req = urllib.request.Request(url, headers=headers or {
+        "User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode(encoding, "replace")
+
+
+def quotes():
+    """One Sina request for the whole universe. Returns {sym: quote}."""
+    syms = ",".join(s for _, s, _ in UNIVERSE)
+    text = _get("https://hq.sinajs.cn/list=" + syms,
+                {"Referer": "https://finance.sina.com.cn",
+                 "User-Agent": "Mozilla/5.0"}, encoding="gbk")
+    out = {}
+    for m in re.finditer(r'var hq_str_(\w+)="([^"]*)"', text):
+        sym, body = m.group(1), m.group(2)
+        f = body.split(",")
+        if len(f) < 32:
+            continue
+        try:
+            prev = float(f[2])
+            last = float(f[3]) or prev
+            q = {
+                "sym": sym, "name": f[0],
+                "open": float(f[1]) or prev,
+                "prev": prev, "last": last,
+                "high": float(f[4]) or last, "low": float(f[5]) or last,
+                "volume": float(f[8]), "amount": float(f[9]),
+                "date": f[30], "time": f[31],
+                "chg": (last / prev - 1) * 100 if prev else 0.0,
+            }
+            out[sym] = q
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def history(sym, bars=320, refresh=False):
+    """Completed daily bars: [{'t': date str, 'o','h','l','c','v'}]."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    f = CACHE / f"{sym}.json"
+    if f.exists() and not refresh and time.time() - f.stat().st_mtime < HIST_TTL:
+        return json.loads(f.read_text())
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+           f"param={sym},day,,,{bars},qfq")
+    raw = json.loads(_get(url))
+    d = (raw.get("data") or {}).get(sym) or {}
+    rows = d.get("qfqday") or d.get("day") or []
+    out = []
+    for r in rows:
+        if len(r) < 6:
+            continue
+        out.append({"t": r[0], "o": float(r[1]), "c": float(r[2]),
+                    "h": float(r[3]), "l": float(r[4]), "v": float(r[5])})
+    out.sort(key=lambda x: x["t"])
+    f.write_text(json.dumps(out))
+    return out
+
+
+def candles(sym, bars=320, quote=None):
+    """Completed bars, plus today's live bar if the market has traded today."""
+    cs = history(sym, bars)
+    if quote and quote.get("date") and cs:
+        today = quote["date"]
+        bar = {"t": today, "o": quote["open"], "h": quote["high"],
+               "l": quote["low"], "c": quote["last"], "v": quote["volume"]}
+        if cs[-1]["t"] == today:
+            cs[-1] = bar
+        elif today > cs[-1]["t"]:
+            cs.append(bar)
+    return cs
+
+
+def session(now=None):
+    """China A-share session state in Asia/Shanghai."""
+    now = now or datetime.now(TZ)
+    mins = now.hour * 60 + now.minute
+    weekday = now.weekday() < 5
+    pre = weekday and 9 * 60 + 15 <= mins < 9 * 60 + 30
+    morning = weekday and 9 * 60 + 30 <= mins <= 11 * 60 + 30
+    lunch = weekday and 11 * 60 + 30 < mins < 13 * 60
+    afternoon = weekday and 13 * 60 <= mins <= 15 * 60
+    open_ = morning or afternoon
+    if open_:
+        label = "OPEN"
+    elif pre:
+        label = "PRE-OPEN"
+    elif lunch:
+        label = "LUNCH"
+    elif weekday and mins < 9 * 60 + 15:
+        label = "PRE-OPEN"
+    else:
+        label = "CLOSED"
+    if morning:
+        nxt = "CLOSE 11:30"
+    elif lunch:
+        nxt = "OPEN 13:00"
+    elif weekday and mins < 9 * 60 + 15:
+        nxt = "OPEN 09:30"
+    elif weekday and 9 * 60 + 15 <= mins < 9 * 60 + 30:
+        nxt = "OPEN 09:30"
+    elif afternoon:
+        nxt = "CLOSE 15:00"
+    else:
+        d = now
+        for _ in range(8):
+            d += timedelta(days=1)
+            if d.weekday() < 5:
+                break
+        nxt = "OPEN " + d.strftime("%a 09:30").upper()
+    return {"open": open_, "label": label, "next": nxt,
+            "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "weekday": now.weekday()}
+
+
+def snapshot():
+    """Quotes + candles for the whole universe."""
+    qs = quotes()
+    rows = []
+    for label, sym, cn in UNIVERSE:
+        q = qs.get(sym)
+        if not q:
+            continue
+        cs = candles(sym, 320, q)
+        rows.append({
+            "label": label, "sym": sym, "cn": cn,
+            "px": q["last"], "chg": round(q["chg"], 2),
+            "open": q["open"], "prev": q["prev"],
+            "high": q["high"], "low": q["low"],
+            "amount": q["amount"], "time": q["time"], "date": q["date"],
+            "spark": [c["c"] for c in cs[-60:]],
+            "close": q["last"],
+            "history": cs[-260:],
+        })
+    return rows
+
+
+if __name__ == "__main__":
+    s = session()
+    print("session", s)
+    rows = snapshot()
+    for r in rows:
+        print(f"{r['label']:9} {r['sym']:9} {r['px']:>9.3f} {r['chg']:>+6.2f}%  "
+              f"bars {len(r['history'])}  spark {len(r['spark'])}")
+````
+
+### `paper.py`
+
+````python
+"""Paper rotation desk for China A-share ETFs.
+
+Rules (deliberately boring, A-share legal):
+  - universe: six liquid ETFs
+  - signal at each daily close: 20-day momentum, must be positive and above
+    the 20-day moving average; hold the strongest one, else cash
+  - execute at the NEXT day's open (no same-close fill), so T+1 is respected
+  - 100-share lots, 2.5 bp commission (min CNY 5), 5 bp slippage
+  - ETFs are stamp-duty exempt; no shorting, no leverage
+
+This is a monitor/paper account. It never places an order.
+"""
+
+import math
+from datetime import datetime
+
+import market
+
+START = 500_000.0
+LOOKBACK = 20
+LOT = 100
+COMMISSION = 0.00025
+MIN_COMMISSION = 5.0
+SLIP = 0.0005
+STAMP_DUTY = 0.0          # A-share ETFs are exempt
+
+
+def _series(row):
+    bars = sorted(row["history"], key=lambda b: b["t"])
+    return bars, {b["t"]: i for i, b in enumerate(bars)}
+
+
+def _signal(series, idx, d):
+    i = idx.get(d)
+    cs = [b["c"] for b in series]
+    if i is None or i < LOOKBACK:
+        return None
+    mom = cs[i] / cs[i - LOOKBACK] - 1
+    ma = sum(cs[i - LOOKBACK + 1:i + 1]) / LOOKBACK
+    return {"mom": mom * 100, "ma": ma, "px": cs[i], "above": cs[i] > ma}
+
+
+def _commission(notional):
+    return max(MIN_COMMISSION, notional * COMMISSION)
+
+
+def build(rows, days=220, start=START):
+    etfs = [r for r in rows if r["sym"] in {s for _, s, _ in market.ETFS}]
+    by = {r["sym"]: _series(r) for r in etfs}
+    label = {r["sym"]: r["label"] for r in etfs}
+    cn = {r["sym"]: r["cn"] for r in etfs}
+
+    # A-share trading calendar from the CSI300 ETF.
+    cal_row = next(r for r in etfs if r["sym"] == "sh510300")
+    cal = [b["t"] for b in sorted(cal_row["history"], key=lambda b: b["t"])]
+    cal = cal[-days:]
+
+    cash, holding, pending = start, None, None
+    trades, fills, curve, frames = [], [], [], []
+    peak = start
+
+    for d in cal:
+        # 1) execute the previous close's target at today's open
+        if pending != (holding["sym"] if holding else None):
+            if holding:
+                bars, idx = by[holding["sym"]]
+                i = idx.get(d)
+                if i is not None:
+                    px = bars[i]["o"] * (1 - SLIP)
+                    proceeds = px * holding["units"]
+                    fee = _commission(proceeds) + proceeds * STAMP_DUTY
+                    cash += proceeds - fee
+                    pnl = (px - holding["entry"]) * holding["units"] - fee - holding["fee"]
+                    trades.append({"sym": holding["sym"], "label": label[holding["sym"]],
+                                   "buy_t": holding["t"], "sell_t": d,
+                                   "entry": holding["entry"], "exit": px,
+                                   "units": holding["units"], "pnl": pnl,
+                                   "pnl_pct": pnl / start * 100})
+                    fills.append({"t": d, "sym": holding["sym"],
+                                  "label": label[holding["sym"]], "kind": "SELL",
+                                  "px": px, "units": holding["units"], "pnl": pnl})
+                    holding = None
+            if pending and cash > 0:
+                bars, idx = by[pending]
+                i = idx.get(d)
+                if i is not None:
+                    px = bars[i]["o"] * (1 + SLIP)
+                    lot_px = px * LOT
+                    units = int((cash * 0.98) // lot_px) * LOT
+                    if units > 0:
+                        notional = units * px
+                        fee = _commission(notional)
+                        if notional + fee <= cash:
+                            cash -= notional + fee
+                            holding = {"sym": pending, "units": units, "entry": px,
+                                       "fee": fee, "t": d}
+                            fills.append({"t": d, "sym": pending,
+                                          "label": label[pending], "kind": "BUY",
+                                          "px": px, "units": units, "pnl": None})
+
+        # 2) signal at today's close -> target for the next open
+        sigs = {}
+        for r in etfs:
+            s = r["sym"]
+            sigs[s] = _signal(by[s][0], by[s][1], d)
+        eligible = [s for s, v in sigs.items()
+                    if v and v["above"] and v["mom"] > 0]
+        target = max(eligible, key=lambda s: sigs[s]["mom"]) if eligible else None
+        pending = target
+
+        # 3) mark at the close
+        equity = cash
+        if holding:
+            bars, idx = by[holding["sym"]]
+            i = idx.get(d)
+            if i is not None:
+                equity += bars[i]["c"] * holding["units"]
+        peak = max(peak, equity)
+        curve.append([d, round(equity, 2)])
+
+        tape = []
+        for s in sigs:
+            v = sigs[s]
+            bars, idx = by[s]
+            i = idx.get(d)
+            if v is None or i is None:
+                continue
+            prev = bars[i - 1]["c"] if i > 0 else v["px"]
+            tape.append({
+                "sym": s, "label": label[s], "cn": cn[s],
+                "px": v["px"], "chg": round((v["px"] / prev - 1) * 100, 2),
+                "mom": round(v["mom"], 2), "ma": round(v["ma"], 4),
+                "above": v["above"], "eligible": v["above"] and v["mom"] > 0,
+                "spark": [b["c"] for b in bars[max(0, i - 59):i + 1]],
+                "held": bool(holding and holding["sym"] == s),
+                "units": holding["units"] if holding and holding["sym"] == s else 0,
+                "entry": holding["entry"] if holding and holding["sym"] == s else 0,
+            })
+        tape.sort(key=lambda x: x["mom"], reverse=True)
+        for rank, t in enumerate(tape, 1):
+            t["rank"] = rank
+
+        pos = []
+        if holding:
+            bars, idx = by[holding["sym"]]
+            i = idx.get(d)
+            px = bars[i]["c"] if i is not None else holding["entry"]
+            pos.append({"sym": holding["sym"], "label": label[holding["sym"]],
+                        "units": holding["units"], "entry": holding["entry"],
+                        "px": px, "value": px * holding["units"],
+                        "upnl": (px - holding["entry"]) * holding["units"] - holding["fee"],
+                        "upnl_pct": (px / holding["entry"] - 1) * 100,
+                        "t": holding["t"]})
+        wins_so_far = sum(1 for x in trades if x["pnl"] > 0)
+        losses_so_far = len(trades) - wins_so_far
+        frames.append({
+            "t": d, "equity": round(equity, 2), "cash": round(cash, 2),
+            "pnl": round(equity - start, 2),
+            "pnl_pct": round((equity / start - 1) * 100, 2),
+            "dd_pct": round(max(0, (peak - equity) / peak) * 100, 2),
+            "positions": pos, "holding": holding["sym"] if holding else None,
+            "target": target, "tape": tape,
+            "fills": len(fills), "last_fill": fills[-1] if fills else None,
+            "fill_log": fills[-40:], "trades": len(trades),
+            "last_trades": trades[-14:],
+            "wins": wins_so_far, "losses": losses_so_far,
+            "win_rate": round(100 * wins_so_far / max(1, wins_so_far + losses_so_far), 1),
+        })
+
+    wins = sum(1 for t in trades if t["pnl"] > 0)
+    losses = len(trades) - wins
+    final = frames[-1] if frames else {"equity": start, "cash": start, "pnl": 0,
+                                       "pnl_pct": 0, "positions": [], "tape": [],
+                                       "fills": 0, "last_fill": None, "trades": [],
+                                       "holding": None, "target": None, "t": None}
+    dd = 0.0
+    p = start
+    for _, e in curve:
+        p = max(p, e)
+        dd = max(dd, (p - e) / p)
+    return {
+        "start": start, "days": len(frames),
+        "equity": final["equity"], "cash": final["cash"],
+        "pnl": final["pnl"], "pnl_pct": final["pnl_pct"],
+        "dd_pct": round(dd * 100, 2),
+        "fills": len(fills), "trades": len(trades),
+        "wins": wins, "losses": losses,
+        "win_rate": round(100 * wins / max(1, wins + losses), 1),
+        "holding": final["holding"], "target": final["target"],
+        "positions": final["positions"], "tape": final["tape"],
+        "last_fill": final["last_fill"], "last_trades": trades[-14:],
+        "fill_log": fills[-40:],
+        "curve": curve, "frames": frames,
+        "params": {"lookback": LOOKBACK, "start": start, "lot": LOT,
+                   "commission": COMMISSION, "min_commission": MIN_COMMISSION,
+                   "slip": SLIP, "stamp_duty": STAMP_DUTY},
+    }
+
+
+def live_mark(snap, rows):
+    """Mark the paper account with the latest quotes (intraday or last close)."""
+    q = {r["sym"]: r for r in rows}
+    cash = snap["cash"]
+    positions = []
+    for p in snap["positions"]:
+        row = q.get(p["sym"])
+        if not row:
+            positions.append(p)
+            continue
+        px = row["px"]
+        positions.append({**p, "px": px, "value": px * p["units"],
+                          "upnl": (px - p["entry"]) * p["units"],
+                          "upnl_pct": (px / p["entry"] - 1) * 100})
+    equity = cash + sum(p["value"] for p in positions)
+    tape = []
+    for t in snap["tape"]:
+        row = q.get(t["sym"])
+        if row:
+            t = {**t, "px": row["px"], "chg": row["chg"],
+                 "spark": (t["spark"] + [row["px"]])[-60:]}
+        t["held"] = bool(snap["holding"] and t["sym"] == snap["holding"])
+        if t["held"]:
+            t["units"] = next((p["units"] for p in positions
+                               if p["sym"] == t["sym"]), 0)
+            t["entry"] = next((p["entry"] for p in positions
+                               if p["sym"] == t["sym"]), 0)
+        tape.append(t)
+    curve = snap["curve"]
+    peak = max([e for _, e in curve] + [equity]) if curve else equity
+    return {**snap, "positions": positions, "tape": tape,
+            "equity": round(equity, 2),
+            "pnl": round(equity - snap["start"], 2),
+            "pnl_pct": round((equity / snap["start"] - 1) * 100, 2),
+            "dd_pct": round(max(0, (peak - equity) / peak) * 100, 2),
+            "peak": round(peak, 2),
+            "last_fill": snap["last_fill"]}
+
+
+if __name__ == "__main__":
+    rows = market.snapshot()
+    snap = build(rows)
+    s = market.session()
+    snap = live_mark(snap, rows)
+    print("session", s["label"], "|", s["now"])
+    print(f"paper equity {snap['equity']:,.2f}  pnl {snap['pnl']:+,.2f} "
+          f"({snap['pnl_pct']:+.2f}%)  dd {snap['dd_pct']:.2f}%  "
+          f"fills {snap['fills']}  win {snap['win_rate']}%")
+    print("holding", snap["holding"], "target", snap["target"])
+    for p in snap["positions"]:
+        print("pos", p["label"], p["units"], "entry", p["entry"], "px", p["px"],
+              "upnl", round(p["upnl"], 2))
+    for t in snap["tape"]:
+        print(f"{t['rank']}. {t['label']:8} mom {t['mom']:+6.2f}%  "
+              f"above {t['above']}  held {t['held']}")
+    print("frames", len(snap["frames"]), "curve", len(snap["curve"]))
+````
+
+### `server.py`
+
+````python
+#!/usr/bin/env python3
+"""China A-share paper monitor + dashboard.
+
+    python3 server.py      # http://127.0.0.1:8422
+
+Live Sina quotes, Tencent daily bars, a 6-ETF momentum rotation paper account
+with T+1, 100-share lots and A-share costs. No key, no orders, no money moves.
+"""
+
+import json
+import os
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import market
+import paper
+
+HERE = Path(__file__).resolve().parent
+HOST = os.environ.get("ASHARE_HOST", "0.0.0.0")
+PORT = int(os.environ.get("ASHARE_PORT", "8422"))
+MAX_DD = 0.20
+INDEX_SYMS = {s for _, s, _ in market.INDICES}
+
+LOCK = threading.Lock()
+BASE = None
+PLAY = {"frames": [], "i": 0, "active": False}
+
+
+def base():
+    global BASE
+    with LOCK:
+        if BASE is None:
+            rows = market.snapshot()
+            s = market.session()
+            if s["label"] != "CLOSED":
+                today = s["now"][:10]
+                for r in rows:
+                    r["history"] = [b for b in r["history"] if b["t"] < today]
+            BASE = {"rows": rows, "paper": paper.build(rows),
+                    "built": time.time()}
+    return BASE
+
+
+def live_rows():
+    b = base()
+    qs = market.quotes()
+    out = []
+    for r in b["rows"]:
+        q = qs.get(r["sym"])
+        if not q:
+            continue
+        out.append({**r, "px": q["last"], "chg": q["chg"],
+                    "open": q["open"], "high": q["high"], "low": q["low"],
+                    "amount": q["amount"], "time": q["time"],
+                    "date": q["date"]})
+    return out
+
+
+def index_rows(rows):
+    return [{"label": r["label"], "sym": r["sym"], "cn": r["cn"],
+             "px": r["px"], "chg": r["chg"], "amount": r["amount"],
+             "spark": (r["spark"] + [r["px"]])[-60:]}
+            for r in rows if r["sym"] in INDEX_SYMS]
+
+
+def breadth(indices, etfs):
+    up = sum(1 for r in indices if r["chg"] > 0)
+    above = sum(1 for t in etfs if t.get("above"))
+    avg = sum(r["chg"] for r in indices) / max(1, len(indices))
+    return {"up": up, "down": len(indices) - up, "above": above,
+            "total": len(etfs), "avg": round(avg, 2)}
+
+
+def pack(rows, snap, indices=None):
+    b = base()
+    indices = indices or index_rows(rows)
+    etfs = snap["tape"]
+    p = {k: v for k, v in snap.items() if k != "frames"}
+    return {"session": market.session(), "indices": indices, "etfs": etfs,
+            "paper": p, "curve": snap["curve"],
+            "breadth": breadth(indices, etfs),
+            "built": b["built"], "max_dd": MAX_DD * 100}
+
+
+def payload():
+    b = base()
+    rows = live_rows()
+    snap = paper.live_mark(b["paper"], rows)
+    return pack(rows, snap)
+
+
+def base_indices():
+    return index_rows(base()["rows"])
+
+
+def index_rows_at(rows, date):
+    out = []
+    for r in rows:
+        if r["sym"] not in INDEX_SYMS:
+            continue
+        bars = [b for b in r["history"] if b["t"] <= date]
+        if not bars:
+            continue
+        b = bars[-1]
+        prev = bars[-2] if len(bars) > 1 else b
+        chg = (b["c"] / prev["c"] - 1) * 100 if prev["c"] else 0
+        out.append({"label": r["label"], "sym": r["sym"], "cn": r["cn"],
+                    "px": b["c"], "chg": round(chg, 2), "amount": 0,
+                    "spark": [x["c"] for x in bars[-60:]]})
+    return out
+
+
+def frame_payload():
+    b = base()
+    if not PLAY["frames"]:
+        return payload()
+    i = max(0, min(PLAY["i"], len(PLAY["frames"]) - 1))
+    fr = dict(PLAY["frames"][i])
+    fr["curve"] = b["paper"]["curve"][:i + 1]
+    fr["mode"] = "replay"
+    fr["playing"] = PLAY["active"]
+    fr["start"] = b["paper"]["start"]
+    fr["params"] = b["paper"]["params"]
+    fr["progress"] = round(100 * (i + 1) / len(PLAY["frames"]), 1)
+    return pack(b["rows"], fr, index_rows_at(b["rows"], fr["t"]))
+
+
+def start_play():
+    frames = base()["paper"]["frames"]
+    PLAY.update(frames=frames, i=0, active=bool(frames))
+
+    def run():
+        while PLAY["active"] and PLAY["frames"]:
+            time.sleep(0.12)
+            if not PLAY["active"]:
+                break
+            if PLAY["i"] < len(PLAY["frames"]) - 1:
+                PLAY["i"] += 1
+            else:
+                time.sleep(2.5)
+                PLAY["i"] = 0
+
+    threading.Thread(target=run, daemon=True).start()
+    return frame_payload()
+
+
+def stop_play():
+    PLAY["active"] = False
+    PLAY["frames"] = []
+    PLAY["i"] = 0
+    return payload()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        try:
+            if path in ("/", "/index.html"):
+                self._send(200, (HERE / "index.html").read_bytes(),
+                           "text/html; charset=utf-8")
+            elif path == "/api/snapshot":
+                self._send(200, json.dumps(payload()))
+            elif path == "/api/live":
+                snap = frame_payload() if PLAY["frames"] else payload()
+                self._send(200, json.dumps(snap))
+            else:
+                self._send(404, '{"error":"not found"}')
+        except Exception as e:
+            self._send(500, json.dumps({"error": str(e)}))
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/api/play":
+            return self._send(200, json.dumps(start_play()))
+        if path == "/api/play/stop":
+            return self._send(200, json.dumps(stop_play()))
+        if path == "/api/refresh":
+            global BASE
+            with LOCK:
+                BASE = None
+            return self._send(200, json.dumps(payload()))
+        self._send(404, '{"error":"not found"}')
+
+    def log_message(self, *args):
+        pass
+
+
+def lan_ips():
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def main():
+    print("China A-share paper monitor 鈥  no keys, no orders")
+    print(f"listening on {HOST}:{PORT}")
+    print(f"  local -> http://127.0.0.1:{PORT}")
+    for ip in lan_ips():
+        print(f"  lan   -> http://{ip}:{PORT}")
+    try:
+        srv = ThreadingHTTPServer((HOST, PORT), Handler)
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped.")
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### `index.html`
+
+````html
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLAUDE FABLE 5.2 // A-SHARE ENGINE</title>
+<style>
+:root{
+  --bg:#060503; --panel:#0c0a04; --panel2:#110f06; --edge:#2b2610; --edge2:#4d4418;
+  --gold:#ffd400; --gold2:#ffe45f; --gold3:#9b881f; --dim:#6f642c;
+  --txt:#efe7bd; --mut:#918651; --white:#fff8d6;
+  --up:#ff4d4d; --down:#3ddc84; --danger:#ff3b30;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Noto Sans CJK SC","Microsoft YaHei",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:
+    radial-gradient(ellipse at 50% -18%,rgba(255,212,0,.11),transparent 55%),
+    radial-gradient(ellipse at 50% 118%,rgba(255,77,77,.05),transparent 55%),
+    var(--bg);
+  color:var(--txt);font-family:var(--mono);font-size:10px;line-height:1.35;overflow-x:hidden}
+.app{max-width:1500px;margin:0 auto;padding:7px;display:flex;flex-direction:column;min-height:100vh}
+.panel{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--edge);
+  border-radius:3px;padding:6px 8px;position:relative;min-width:0;overflow:hidden}
+.panel::after{content:"";position:absolute;inset:0;pointer-events:none;border-radius:3px;
+  box-shadow:inset 0 0 30px rgba(255,212,0,.035)}
+.ph{display:flex;align-items:center;gap:6px;font-size:9px;letter-spacing:1px;text-transform:uppercase;
+  color:var(--gold);border-bottom:1px solid var(--edge);padding-bottom:4px;margin-bottom:5px}
+.ph .sub{color:var(--mut);margin-left:auto;letter-spacing:.2px;text-transform:none;font-size:8.5px}
+.ph .n{color:var(--gold2)}
+.up{color:var(--up)} .down{color:var(--down)} .gold{color:var(--gold)} .mut{color:var(--mut)}
+.bad{color:var(--danger)}
+.mono{font-variant-numeric:tabular-nums}
+/* header */
+.top{display:flex;align-items:center;gap:12px;border:1px solid var(--edge);border-radius:3px;
+  background:linear-gradient(180deg,#121006,#0a0904);padding:7px 10px;margin-bottom:6px;flex-wrap:wrap}
+.logo{width:36px;height:36px;flex:none;border:1px solid var(--gold3);border-radius:3px;
+  background:#0e0c04;display:grid;place-items:center}
+.logo svg{width:26px;height:26px;display:block}
+.title h1{margin:0;font-size:16px;letter-spacing:1.6px;color:var(--white);font-weight:800}
+.title h1 .slash{color:var(--gold)}
+.title .sub{font-size:8.5px;color:var(--mut);letter-spacing:.5px;margin-top:2px}
+.title .dot{display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--up);
+  margin-right:4px;vertical-align:1px;box-shadow:0 0 6px var(--up);animation:pulse 1.8s infinite}
+@keyframes pulse{50%{opacity:.3}}
+.hstats{margin-left:auto;display:flex;gap:14px;align-items:flex-end;text-align:right}
+.hs .k{font-size:7.5px;letter-spacing:1px;color:var(--mut)}
+.hs .v{font-size:14px;font-weight:800;color:var(--white);font-variant-numeric:tabular-nums;line-height:1.1}
+.hs .c{font-size:8px;font-weight:600;font-variant-numeric:tabular-nums}
+.sess{display:flex;flex-direction:column;gap:2px;align-items:flex-end;min-width:92px}
+.pill{border:1px solid var(--edge2);border-radius:2px;padding:1px 5px;font-size:8px;color:var(--mut);background:#0f2417}
+.pill.live{background:var(--up);border-color:var(--up);color:#1a0303;font-weight:800}
+.clock{font-size:14px;color:var(--white);letter-spacing:1px}
+/* tabs */
+.tabs{display:grid;grid-template-columns:repeat(6,1fr);gap:4px;margin-bottom:6px}
+.tab{position:relative;text-align:left;font-family:var(--mono);cursor:pointer;color:var(--mut);
+  background:linear-gradient(180deg,#141106,#0b0904);border:1px solid var(--edge);border-radius:3px;
+  padding:5px 6px 4px;overflow:hidden;transition:background .15s,color .15s,border-color .15s}
+.tab:hover{border-color:var(--edge2)}
+.tab .tnum{position:absolute;right:5px;top:1px;font-size:17px;font-weight:800;color:rgba(255,212,0,.10);line-height:1}
+.tab .tname{display:block;font-size:8.5px;letter-spacing:.5px;color:var(--gold2);white-space:nowrap}
+.tab .tpx{display:block;font-size:14px;font-weight:800;color:var(--white);line-height:1.15;font-variant-numeric:tabular-nums}
+.tab .tmom{display:block;font-size:8px;letter-spacing:.3px;white-space:nowrap}
+.tab .held{position:absolute;right:5px;bottom:3px;font-size:7px;color:var(--gold);font-weight:800}
+.tab.on{background:linear-gradient(180deg,var(--gold),#e6bf00);border-color:var(--gold);color:#141002}
+.tab.on .tname,.tab.on .tpx,.tab.on .tmom,.tab.on .held{color:#141002}
+.tab.on .tnum{color:rgba(0,0,0,.14)}
+.tab.holds:not(.on){border-color:var(--gold3)}
+/* main */
+.main{display:grid;grid-template-columns:1.05fr 1.35fr .95fr;gap:6px;align-items:stretch;flex:1 1 auto}
+.col{display:flex;flex-direction:column;gap:6px;min-width:0}
+.tape{flex:0 0 auto}
+.logs{flex:0 0 300px;min-height:0;display:flex;flex-direction:column}
+.netp{flex:1 1 auto;display:flex;flex-direction:column;min-height:420px}
+.eqp{flex:0 0 auto}
+.sel{flex:0 0 auto}
+.gate{flex:1 1 auto}
+/* tape */
+.subhead{display:flex;justify-content:space-between;font-size:7.5px;letter-spacing:1px;
+  color:var(--gold3);border-top:1px solid var(--edge);margin-top:5px;padding-top:4px}
+.subhead:first-of-type{border-top:0;margin-top:0;padding-top:0}
+.srow{display:grid;grid-template-columns:1fr 74px 48px 62px;gap:5px;align-items:center;
+  padding:4px 0;border-bottom:1px solid rgba(43,38,16,.45)}
+.srow.etf{grid-template-columns:1fr 70px 48px 44px 62px}
+.slabel b{display:block;font-size:9.5px;color:var(--white);letter-spacing:.3px}
+.slabel i{display:block;font-style:normal;font-size:7px;color:var(--mut);white-space:nowrap;overflow:hidden}
+.spx{text-align:right;font-size:10px;color:var(--gold2);font-variant-numeric:tabular-nums}
+.schg{text-align:right;font-size:8.5px;font-variant-numeric:tabular-nums}
+.sspark svg{display:block;width:58px;height:15px}
+.smom{text-align:right;font-size:8.5px;font-variant-numeric:tabular-nums}
+.sheld{text-align:right;font-size:7px;color:var(--gold);white-space:nowrap}
+.srow.pos{background:rgba(255,212,0,.045)}
+.livebar{display:flex;gap:9px;flex-wrap:wrap;font-size:8px;color:var(--mut);
+  border-top:1px solid var(--edge);margin-top:5px;padding-top:4px}
+.livebar b{color:var(--gold2);font-weight:700;font-variant-numeric:tabular-nums}
+.livebar .up{color:var(--up)} .livebar .down{color:var(--down)}
+/* logs */
+#logRows{flex:1 1 auto;overflow:auto;font-size:8.5px;line-height:1.6;
+  scrollbar-width:thin;scrollbar-color:var(--edge2) transparent}
+.frow{display:grid;grid-template-columns:54px 34px 1fr 52px;gap:5px;padding:1px 0;white-space:nowrap}
+.frow .ft{color:#5f5626}
+.frow .fk{font-weight:800;font-size:7.5px}
+.fk.buy{color:var(--up)} .fk.sell{color:var(--down)}
+.frow .fl{color:#b8ad78;overflow:hidden;text-overflow:ellipsis}
+.frow .fp{text-align:right;font-variant-numeric:tabular-nums}
+.progress{height:3px;background:#191505;margin-top:5px;border-radius:2px;overflow:hidden}
+.progress i{display:block;height:100%;background:linear-gradient(90deg,var(--gold3),var(--gold));width:0}
+.progline{display:flex;justify-content:space-between;font-size:7.5px;color:var(--mut);margin-top:2px}
+.progline b{color:var(--gold2)}
+/* network */
+.badges{margin-left:auto;color:var(--mut);font-size:7.5px;letter-spacing:.3px}
+.badges b{color:var(--gold2)}
+.netwrap{position:relative;flex:1 1 auto;min-height:350px}
+#net{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair}
+.netlabel{position:absolute;font-size:7.5px;letter-spacing:1px;color:var(--dim);pointer-events:none}
+.netlabel.a{left:8px;top:8px}.netlabel.b{right:8px;top:8px;text-align:right}
+.netlabel b{display:block;color:var(--gold3);font-size:8.5px}
+.netleg{display:flex;gap:12px;font-size:7.5px;color:var(--mut);padding-top:3px;flex-wrap:wrap}
+.netleg i{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:3px;vertical-align:0}
+/* equity */
+#eq{width:100%;height:150px;display:block}
+.mini-btn{font-family:var(--mono);font-size:7.5px;letter-spacing:.6px;font-weight:700;cursor:pointer;
+  color:#141002;background:var(--gold);border:1px solid var(--gold);border-radius:2px;padding:1px 5px}
+.mini-btn:disabled{opacity:.45;cursor:wait}
+.mini-btn.ghost{background:transparent;color:var(--mut);border-color:var(--edge2)}
+/* right */
+.selbig{font-size:23px;font-weight:800;letter-spacing:.4px;line-height:1.1;margin:1px 0 2px;
+  font-variant-numeric:tabular-nums}
+.selbig small{font-size:9px;color:var(--mut);font-weight:400;letter-spacing:0}
+.kv{display:flex;flex-direction:column;gap:2px}
+.kv .r{display:flex;justify-content:space-between;gap:8px;font-size:8.5px;
+  border-bottom:1px dashed rgba(43,38,16,.6);padding:2px 0}
+.kv .r span{color:var(--mut);text-transform:uppercase;letter-spacing:.4px;font-size:7.5px}
+.kv .r b{font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums;text-align:right}
+.div{border-top:1px solid var(--edge);color:var(--gold3);font-size:7.5px;letter-spacing:1px;margin:7px 0 4px;padding-top:5px}
+.ks{display:flex;justify-content:space-between;align-items:center;border:1px solid #6b1d18;
+  background:rgba(255,77,77,.10);border-radius:2px;padding:4px 6px;margin-bottom:6px}
+.ks span{font-size:8px;letter-spacing:1px;color:var(--up)}
+.ks b{font-size:9px;letter-spacing:1.2px;color:var(--up)}
+.grow{margin:4px 0 6px}
+.ghead{display:flex;justify-content:space-between;font-size:8px;margin-bottom:2px;color:var(--mut)}
+.ghead b{font-weight:700;font-variant-numeric:tabular-nums}
+.bar{height:4px;background:#1a1606;border-radius:2px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--gold);border-radius:2px}
+.bar i.bad{background:var(--danger)}
+/* ticker */
+.ticker{overflow:hidden;border-top:1px solid var(--edge);margin-top:6px;background:#080702;
+  white-space:nowrap;font-size:8px;color:var(--mut);padding:4px 0}
+.ticker .in{display:inline-block;padding-left:0;animation:tick 60s linear infinite}
+.ticker span{margin:0 16px}
+.ticker b{color:var(--gold2);font-weight:700}
+@keyframes tick{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+@media(max-width:1100px){
+  .main{grid-template-columns:1fr 1fr}
+  .right{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr}
+  .tabs{grid-template-columns:repeat(3,1fr)}
+  .hstats{margin-left:0;flex-wrap:wrap}
+}
+@media(max-width:700px){
+  .main{grid-template-columns:1fr}
+  .right{grid-template-columns:1fr}
+  .tabs{grid-template-columns:repeat(2,1fr)}
+}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header class="top">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <g fill="#ffd400">
+          <rect x="1" y="1" width="5" height="5"/><rect x="9" y="1" width="5" height="5"/><rect x="17" y="1" width="5" height="5"/>
+          <rect x="1" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/><rect x="17" y="9" width="5" height="5"/>
+          <rect x="1" y="17" width="5" height="5"/><rect x="9" y="17" width="5" height="5"/><rect x="17" y="17" width="5" height="5"/>
+        </g>
+        <rect x="9" y="9" width="5" height="5" fill="#ff4d4d"/>
+      </svg>
+    </div>
+    <div class="title">
+      <h1>CLAUDE FABLE 5.2 <span class="slash">//</span> A-SHARE ENGINE</h1>
+      <div class="sub"><i class="dot"></i>LIVE 路 CHINA A-SHARE ROTATION MONITOR 路 <span id="today">鈥 </span></div>
+    </div>
+    <div class="hstats">
+      <div class="hs"><div class="k">SH COMP</div><div class="v" id="hSh">鈥 </div><div class="c" id="hShC">鈥 </div></div>
+      <div class="hs"><div class="k">SZ COMP</div><div class="v" id="hSz">鈥 </div><div class="c" id="hSzC">鈥 </div></div>
+      <div class="hs"><div class="k">CHINEXT</div><div class="v" id="hCy">鈥 </div><div class="c" id="hCyC">鈥 </div></div>
+      <div class="hs"><div class="k">PAPER PNL</div><div class="v" id="hPnl">鈥 </div><div class="c" id="hPnlC">鈥 </div></div>
+      <div class="hs"><div class="k">MAX DD</div><div class="v" id="hDd">鈥 </div></div>
+    </div>
+    <div class="sess">
+      <span class="pill" id="status">鈥 </span>
+      <span class="clock" id="clock">--:--:--</span>
+      <span class="mut" id="next" style="font-size:7px">鈥 </span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs"></nav>
+
+  <main class="main">
+    <div class="col left">
+      <section class="panel tape">
+        <div class="ph"><span style="color:var(--up)">鈼 </span> LIVE TAPE + POSITIONS
+          <span class="sub" id="tapeDate">鈥 </span></div>
+        <div class="subhead"><span>INDICES</span><span>CHG 路 60D</span></div>
+        <div id="idxRows"></div>
+        <div class="subhead"><span>ETF ROTATION 路 20D MOM</span><span>RANK 路 HELD</span></div>
+        <div id="etfRows"></div>
+        <div class="livebar" id="account">鈥 </div>
+      </section>
+
+      <section class="panel logs">
+        <div class="ph"><span class="n">鈻 </span> PAPER EXECUTION LOG
+          <span class="sub">// T+1 路 100-SHARE LOTS</span></div>
+        <div id="logRows"></div>
+        <div class="progress"><i id="progBar"></i></div>
+        <div class="progline"><span id="progText">鈥 </span><b id="progRight">鈥 </b></div>
+      </section>
+    </div>
+
+    <div class="col mid">
+      <section class="panel netp">
+        <div class="ph">SECTOR ROTATION NETWORK
+          <span class="badges" id="netBadges">鈥 </span>
+        </div>
+        <div class="netwrap">
+          <canvas id="net"></canvas>
+          <div class="netlabel a"><b>A-SHARE ROTATION</b>20D MOMENTUM 路 MA20 FILTER</div>
+          <div class="netlabel b"><b>6 ETFs</b>TOP 1 HELD 路 CASH FALLBACK</div>
+        </div>
+        <div class="netleg">
+          <span><i style="background:var(--gold)"></i>HELD</span>
+          <span><i style="background:var(--up)"></i>ELIGIBLE</span>
+          <span><i style="background:#5c5326"></i>BELOW MA20</span>
+          <span style="margin-left:auto">绾㈡定缁胯穼 路 red = up 路 green = down</span>
+        </div>
+      </section>
+
+      <section class="panel eqp">
+        <div class="ph">PAPER EQUITY
+          <button id="btnPlay" class="mini-btn">PLAY 220D</button>
+          <button id="btnStop" class="mini-btn ghost" style="display:none">STOP</button>
+          <button id="btnRefresh" class="mini-btn ghost">REFRESH</button>
+          <span class="sub" id="eqSub">鈥 </span>
+        </div>
+        <canvas id="eq"></canvas>
+      </section>
+    </div>
+
+    <div class="col right">
+      <section class="panel sel">
+        <div class="ph" id="selHead">ETF // 鈥  <span class="sub" id="selRank">鈥 </span></div>
+        <div class="selbig" id="selMom">鈥 </div>
+        <div class="kv" id="selRows"></div>
+      </section>
+
+      <section class="panel gate">
+        <div class="ph">A-SHARE RISK GATE <span class="sub">paper 路 no orders</span></div>
+        <div class="ks"><span>T+1 LOCK</span><b>ARMED</b></div>
+        <div id="gateRows"></div>
+        <div class="kv" id="costRows"></div>
+        <div class="div">STRATEGY</div>
+        <div class="kv" id="specRows"></div>
+        <div class="div">SIGNAL</div>
+        <div class="kv" id="sigRows"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="ticker"><div class="in" id="ticker"></div></footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmtPct = (x, d = 2) => x == null ? '鈥 ' : (x >= 0 ? '+' : '') + x.toFixed(d) + '%';
+const fmtN = (x, d = 2) => x == null ? '鈥 ' : Number(x).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const cls = x => x == null ? 'mut' : (x >= 0 ? 'up' : 'down');
+const money = x => x == null ? '鈥 ' : '楼' + fmtN(x, 2);
+let S = null, selected = null, hovered = null;
+let netPos = [], netAngle = 0;
+
+function cnNow() {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit',
+    minute: '2-digit', second: '2-digit', hour12: false }).format(new Date());
+}
+function cnDate() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
+function spark(vals, good) {
+  if (!vals || vals.length < 2) return '';
+  const w = 58, h = 15, mn = Math.min(...vals), mx = Math.max(...vals), r = (mx - mn) || 1;
+  const pts = vals.map((v, i) =>
+    `${(i / (vals.length - 1) * w).toFixed(1)},${(h - 1 - (v - mn) / r * (h - 2)).toFixed(1)}`).join(' ');
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline points="${pts}"
+    fill="none" stroke="${good ? '#ff4d4d' : '#3ddc84'}" stroke-width="1.1" opacity=".9"/></svg>`;
+}
+
+function renderHeader() {
+  const ix = Object.fromEntries(S.indices.map(r => [r.sym, r]));
+  const map = [['sh000001', 'hSh', 'hShC'], ['sz399001', 'hSz', 'hSzC'],
+               ['sz399006', 'hCy', 'hCyC']];
+  for (const [sym, vid, cid] of map) {
+    const r = ix[sym];
+    $(vid).textContent = r ? fmtN(r.px, 2) : '鈥 ';
+    $(cid).textContent = r ? fmtPct(r.chg) : '鈥 ';
+    $(cid).className = 'c ' + cls(r ? r.chg : null);
+  }
+  const p = S.paper;
+  $('hPnl').textContent = (p.pnl >= 0 ? '+' : '-') + '楼' + fmtN(Math.abs(p.pnl), 0);
+  $('hPnl').className = 'v ' + cls(p.pnl);
+  $('hPnlC').textContent = fmtPct(p.pnl_pct) + ' 路 ' + (p.mode === 'replay' ? 'REPLAY' : 'PAPER');
+  $('hPnlC').className = 'c ' + cls(p.pnl);
+  $('hDd').textContent = (p.dd_pct || 0).toFixed(1) + '%';
+  $('hDd').className = 'v ' + ((p.dd_pct || 0) > S.max_dd ? 'bad' : '');
+  const replay = S.paper.mode === 'replay';
+  $('today').textContent = replay ? 'REPLAY ' + S.paper.t
+    : (S.session.now || cnDate()).slice(0, 10);
+  $('status').textContent = replay ? 'REPLAY' : S.session.label;
+  $('status').className = 'pill ' + (replay || S.session.open ? 'live' : '');
+  $('next').textContent = replay
+    ? `${S.paper.progress || 0}% 路 ${S.paper.t}` : S.session.next;
+  $('tapeDate').textContent = replay ? 'REPLAY ' + S.paper.t
+    : (S.session.now ? S.session.now.slice(0, 16) : '鈥 ');
+}
+
+function renderTabs() {
+  $('tabs').innerHTML = (S.etfs || []).map(e => {
+    const on = e.sym === selected ? ' on' : '';
+    const holds = e.held ? ' holds' : '';
+    return `<button class="tab${on}${holds}" data-sym="${e.sym}">
+      <span class="tnum">${String(e.rank).padStart(2, '0')}</span>
+      <span class="tname">${e.label}</span>
+      <span class="tpx">${fmtN(e.px, 3)}</span>
+      <span class="tmom ${cls(e.mom)}">${fmtPct(e.mom)} 20D</span>
+      <span class="held">${e.held ? '鈼  HELD' : ''}</span>
+    </button>`;
+  }).join('');
+  $('tabs').querySelectorAll('.tab').forEach(el => {
+    el.onclick = () => { selected = el.dataset.sym; renderTabs(); renderSel(); };
+  });
+}
+
+function renderTape() {
+  $('idxRows').innerHTML = (S.indices || []).map(r => `
+    <div class="srow">
+      <span class="slabel"><b>${r.label}</b><i>${r.cn || ''}</i></span>
+      <span class="spx">${fmtN(r.px, 2)}</span>
+      <span class="schg ${cls(r.chg)}">${fmtPct(r.chg)}</span>
+      <span class="sspark">${spark(r.spark, r.chg >= 0)}</span>
+    </div>`).join('');
+
+  $('etfRows').innerHTML = (S.etfs || []).map(e => `
+    <div class="srow etf ${e.held ? 'pos' : ''}" title="${e.cn || ''}">
+      <span class="slabel"><b>${e.label}</b><i>${e.above ? 'above MA20' : 'below MA20'} 路 ${e.cn || ''}</i></span>
+      <span class="spx">${fmtN(e.px, 3)}</span>
+      <span class="schg ${cls(e.chg)}">${fmtPct(e.chg)}</span>
+      <span class="smom ${cls(e.mom)}">${fmtPct(e.mom)}</span>
+      <span class="sheld">${e.held ? '鈼  ' + fmtN(e.units, 0) : '#' + e.rank}</span>
+    </div>`).join('');
+
+  const p = S.paper;
+  const held = p.holding ? (S.etfs.find(e => e.sym === p.holding) || {}).label : 'CASH';
+  $('account').innerHTML = `
+    <span>EQUITY <b>${money(p.equity)}</b></span>
+    <span>CASH <b>${money(p.cash)}</b></span>
+    <span>PNL <b class="${cls(p.pnl)}">${(p.pnl >= 0 ? '+' : '-') + '楼' + fmtN(Math.abs(p.pnl), 0)}</b></span>
+    <span>FILLS <b>${p.fills}</b></span>
+    <span>WIN <b>${(p.win_rate || 0).toFixed(1)}%</b></span>
+    <span>HOLD <b>${held}</b></span>
+    <span>T+1 <b>LOCKED</b></span>`;
+}
+
+function renderLogs() {
+  const p = S.paper;
+  const rows = (p.fill_log || []).slice().reverse();
+  const lines = rows.map(f => `
+    <div class="frow">
+      <span class="ft">${f.t}</span>
+      <span class="fk ${f.kind === 'BUY' ? 'buy' : 'sell'}">${f.kind}</span>
+      <span class="fl">${f.label} ${fmtN(f.px, 3)} 脳 ${fmtN(f.units, 0)}</span>
+      <span class="fp ${f.pnl == null ? 'mut' : cls(f.pnl)}">${f.pnl == null ? '' : (f.pnl >= 0 ? '+' : '') + fmtN(f.pnl, 0)}</span>
+    </div>`);
+  if (!lines.length) lines.push('<div class="mut">waiting for the first rebalance</div>');
+  const el = $('logRows');
+  el.innerHTML = lines.join('');
+  el.scrollTop = el.scrollHeight;
+  $('progBar').style.width = Math.max(2, Math.min(100, p.win_rate || 0)) + '%';
+  $('progText').innerHTML = `FILLS <b>${p.fills}</b> 路 ROUND TRIPS <b>${p.trades}</b> 路 WIN <b>${(p.win_rate || 0).toFixed(1)}%</b>`;
+  $('progRight').textContent = p.mode === 'replay' ? `REPLAY ${p.progress || 0}%` : (S.session.open ? 'MARKET OPEN' : 'MARKET CLOSED');
+}
+
+function renderSel() {
+  const e = (S.etfs || []).find(x => x.sym === selected) || (S.etfs || [])[0];
+  if (!e) return;
+  selected = e.sym;
+  $('selHead').innerHTML = `ETF // ${e.label} <span class="sub" id="selRank">RANK ${e.rank} 路 ${e.above ? 'ABOVE MA20' : 'BELOW MA20'}</span>`;
+  $('selMom').innerHTML = `${fmtPct(e.mom)} <small>20D MOMENTUM</small>`;
+  $('selMom').className = 'selbig ' + cls(e.mom);
+  const pos = (S.paper.positions || []).find(x => x.sym === e.sym);
+  const alloc = pos ? (pos.value / S.paper.equity * 100) : 0;
+  const rows = [
+    ['PRICE', fmtN(e.px, 3), 'gold'],
+    ['DAY CHANGE', fmtPct(e.chg), cls(e.chg)],
+    ['20D MOMENTUM', fmtPct(e.mom), cls(e.mom)],
+    ['MA20', fmtN(e.ma, 4), ''],
+    ['ABOVE MA20', e.above ? 'YES' : 'NO', e.above ? 'up' : 'down'],
+    ['RANK', e.rank + ' / ' + (S.etfs || []).length, ''],
+    ['POSITION', pos ? fmtN(pos.units, 0) + ' units' : 'FLAT', pos ? 'gold' : 'mut'],
+    ['ENTRY', pos ? fmtN(pos.entry, 3) : '鈥 ', ''],
+    ['VALUE', pos ? money(pos.value) : '鈥 ', ''],
+    ['ALLOCATION', pos ? alloc.toFixed(1) + '%' : '0%', ''],
+    ['UNREALIZED', pos ? (pos.upnl >= 0 ? '+' : '') + fmtN(pos.upnl, 0) : '鈥 ', pos ? cls(pos.upnl) : 'mut'],
+  ];
+  $('selRows').innerHTML = rows.map(([k, v, c]) =>
+    `<div class="r"><span>${k}</span><b class="${c}">${v}</b></div>`).join('');
+}
+
+function renderGate() {
+  const p = S.paper;
+  const dd = p.dd_pct || 0;
+  const gates = [
+    { name: 'max drawdown', v: dd, cap: S.max_dd, ok: dd <= S.max_dd, txt: `${dd.toFixed(1)}% / ${S.max_dd.toFixed(0)}%` },
+    { name: 'positions', v: (p.positions || []).length, cap: 1, ok: (p.positions || []).length <= 1, txt: `${(p.positions || []).length} / 1` },
+    { name: 'leverage', v: 0, cap: 1, ok: true, txt: '0脳 路 cash only' },
+    { name: 'lot size', v: 100, cap: 100, ok: true, txt: '100 shares' },
+    { name: 'shorting', v: 0, cap: 1, ok: true, txt: 'off' },
+  ];
+  $('gateRows').innerHTML = gates.map(g => {
+    const w = Math.min(100, Math.abs(g.v) / Math.max(1e-9, g.cap) * 100);
+    return `<div class="grow">
+      <div class="ghead"><span>${g.name}</span><b class="${g.ok ? 'gold' : 'bad'}">${g.txt}</b></div>
+      <div class="bar"><i class="${g.ok ? '' : 'bad'}" style="width:${w}%"></i></div>
+    </div>`;
+  }).join('');
+  const pr = p.params || {};
+  const cost = [
+    ['COMMISSION', (pr.commission * 10000).toFixed(1) + ' bp (min 楼' + pr.min_commission + ')', ''],
+    ['STAMP DUTY', '0% 路 ETF exempt', 'gold'],
+    ['SLIPPAGE', (pr.slip * 10000).toFixed(0) + ' bp', ''],
+    ['SETTLEMENT', 'T+1 路 no same-day sell', 'gold'],
+  ];
+  $('costRows').innerHTML = cost.map(([k, v, c]) =>
+    `<div class="r"><span>${k}</span><b class="${c}">${v}</b></div>`).join('');
+  const spec = [
+    ['UNIVERSE', '6 LIQUID ETFS', ''],
+    ['SIGNAL', '20D MOM 路 MA20 FILTER', ''],
+    ['REBALANCE', 'DAILY AT NEXT OPEN', ''],
+    ['HOLD', 'TOP 1 OR CASH', ''],
+    ['START', money(p.start), 'mut'],
+  ];
+  $('specRows').innerHTML = spec.map(([k, v, c]) =>
+    `<div class="r"><span>${k}</span><b class="${c}">${v}</b></div>`).join('');
+  const held = p.holding ? (S.etfs.find(e => e.sym === p.holding) || {}).label : 'CASH';
+  const target = p.target ? (S.etfs.find(e => e.sym === p.target) || {}).label : 'CASH';
+  const above = (S.etfs || []).filter(e => e.above && e.mom > 0).length;
+  const sig = [
+    ['HELD', held, p.holding ? 'gold' : 'mut'],
+    ['NEXT TARGET', target, p.target ? 'gold' : 'mut'],
+    ['ELIGIBLE', above + ' / ' + (S.etfs || []).length, ''],
+  ];
+  $('sigRows').innerHTML = sig.map(([k, v, c]) =>
+    `<div class="r"><span>${k}</span><b class="${c}">${v}</b></div>`).join('');
+}
+
+function renderBadges() {
+  const b = S.breadth || {};
+  $('netBadges').innerHTML = `ADV <b>${b.up || 0}</b> / DEC <b>${b.down || 0}</b> 路 ABOVE MA20 <b>${b.above || 0}/${b.total || 0}</b> 路 AVG <b>${fmtPct(b.avg)}</b>`;
+}
+
+/* ---------------- network ---------------- */
+function drawNet(ts) {
+  requestAnimationFrame(drawNet);
+  const c = $('net');
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W * dpr || c.height !== H * dpr) { c.width = W * dpr; c.height = H * dpr; }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const etfs = S ? S.etfs : [];
+  if (!etfs.length) {
+    g.fillStyle = '#6f642c'; g.font = '10px ui-monospace,monospace'; g.textAlign = 'center';
+    g.fillText('loading A-share tape...', W / 2, H / 2);
+    return;
+  }
+  const cx = W / 2, cy = H / 2, rx = W * 0.31, ry = H * 0.35;
+  netAngle = (ts || 0) * 0.00002;
+
+  const glow = g.createRadialGradient(cx, cy, 0, cx, cy, rx * 0.9);
+  glow.addColorStop(0, 'rgba(255,212,0,.07)');
+  glow.addColorStop(1, 'rgba(255,212,0,0)');
+  g.fillStyle = glow; g.fillRect(0, 0, W, H);
+  for (let i = 1; i <= 4; i++) {
+    g.strokeStyle = `rgba(255,212,0,${0.03 + i * 0.01})`;
+    g.beginPath(); g.ellipse(cx, cy, rx * i / 4, ry * i / 4, 0, 0, Math.PI * 2); g.stroke();
+  }
+
+  const nodes = etfs.map((e, i) => {
+    const a = -Math.PI / 2 + i * Math.PI * 2 / etfs.length + netAngle;
+    return { e, a, x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry };
+  });
+
+  // chords between neighbours
+  nodes.forEach((n, i) => {
+    const m = nodes[(i + 1) % nodes.length];
+    g.strokeStyle = 'rgba(255,212,0,.06)';
+    g.beginPath(); g.moveTo(n.x, n.y); g.lineTo(m.x, m.y); g.stroke();
+  });
+
+  // spokes centre -> node
+  const maxMom = Math.max(1, ...etfs.map(e => Math.abs(e.mom)));
+  nodes.forEach(n => {
+    const e = n.e;
+    const w = 0.5 + Math.min(2.2, Math.abs(e.mom) / maxMom * 2);
+    g.strokeStyle = e.held ? 'rgba(255,212,0,.55)' : e.above ? 'rgba(255,77,77,.22)' : 'rgba(255,212,0,.07)';
+    g.lineWidth = w;
+    g.beginPath(); g.moveTo(cx, cy); g.lineTo(n.x, n.y); g.stroke();
+  });
+
+  // pulses to held / top momentum
+  nodes.forEach((n, i) => {
+    if (!n.e.held && n.e.rank !== 1) return;
+    const f = (((ts || 0) / 1500) + i * 0.21) % 1;
+    g.fillStyle = n.e.held ? 'rgba(255,212,0,.95)' : 'rgba(255,90,90,.9)';
+    g.beginPath(); g.arc(cx + (n.x - cx) * f, cy + (n.y - cy) * f, 2.2, 0, Math.PI * 2); g.fill();
+  });
+
+  netPos = [];
+  nodes.forEach((n, i) => {
+    const e = n.e;
+    const isSel = e.sym === selected, isHov = i === hovered;
+    const r = (e.held ? 13 : 8 + (6 - e.rank) * 1.1) * (1 + 0.05 * Math.sin((ts || 0) / 650 + i));
+    const col = e.held ? '#ffd400' : e.above ? '#ff4d4d' : '#5c5326';
+    g.shadowColor = e.held ? 'rgba(255,212,0,.9)' : e.above ? 'rgba(255,77,77,.5)' : 'transparent';
+    g.shadowBlur = e.held || e.above ? 10 : 0;
+    g.fillStyle = isSel ? '#fff8d6' : col;
+    g.beginPath(); g.arc(n.x, n.y, r, 0, Math.PI * 2); g.fill();
+    g.shadowBlur = 0;
+    if (e.held || isSel || isHov) {
+      g.strokeStyle = 'rgba(255,228,95,.6)';
+      g.beginPath(); g.arc(n.x, n.y, r + 4, 0, Math.PI * 2); g.stroke();
+    }
+    netPos.push({ x: n.x, y: n.y, r: r + 6, sym: e.sym });
+    g.font = '8px ui-monospace,monospace'; g.textAlign = 'center';
+    g.fillStyle = e.held ? '#ffe45f' : isSel ? '#fff8d6' : '#9b881f';
+    const ly = n.y < cy ? n.y - r - 9 : n.y + r + 13;
+    g.fillText(`${e.rank} ${e.label}`, n.x, ly);
+    g.fillStyle = e.mom >= 0 ? '#ff6a6a' : '#4be39a';
+    g.fillText(`${e.mom >= 0 ? '+' : ''}${e.mom.toFixed(1)}%`, n.x, ly + 9);
+    g.textAlign = 'left';
+  });
+
+  // centre
+  const pulse = 1 + 0.04 * Math.sin((ts || 0) / 700);
+  g.strokeStyle = 'rgba(255,212,0,.55)'; g.lineWidth = 1.4;
+  g.beginPath(); g.arc(cx, cy, 26 * pulse, 0, Math.PI * 2); g.stroke();
+  g.strokeStyle = 'rgba(255,212,0,.18)';
+  g.beginPath(); g.arc(cx, cy, 36 * pulse, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = '#ffd400'; g.beginPath(); g.arc(cx, cy, 4, 0, Math.PI * 2); g.fill();
+  g.textAlign = 'center'; g.font = '8px ui-monospace,monospace'; g.fillStyle = '#ffe45f';
+  g.fillText('A-SHARE', cx, cy + 47);
+  g.fillStyle = '#6f642c'; g.fillText('6 ETF ROTATION', cx, cy + 56);
+  g.textAlign = 'left';
+
+  const sweep = (ts || 0) * 0.0004 % (Math.PI * 2);
+  g.strokeStyle = 'rgba(255,228,95,.13)';
+  g.beginPath(); g.moveTo(cx, cy);
+  g.lineTo(cx + Math.cos(sweep) * rx, cy + Math.sin(sweep) * ry); g.stroke();
+}
+
+const net = $('net');
+function hit(ev) {
+  const r = net.getBoundingClientRect();
+  const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  let best = null, bd = 1e9;
+  netPos.forEach(p => {
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < p.r + 4 && d < bd) { bd = d; best = p.sym; }
+  });
+  return best;
+}
+net.addEventListener('mousemove', e => {
+  const sym = hit(e);
+  hovered = sym ? netPos.findIndex(p => p.sym === sym) : null;
+  net.style.cursor = sym ? 'pointer' : 'crosshair';
+});
+net.addEventListener('mouseleave', () => { hovered = null; });
+net.addEventListener('click', e => {
+  const sym = hit(e);
+  if (sym) { selected = sym; renderTabs(); renderSel(); }
+});
+
+/* ---------------- equity ---------------- */
+function drawEq() {
+  const c = $('eq');
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  c.width = W * dpr; c.height = H * dpr;
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  if (!S) return;
+  const d = S.curve || [];
+  if (d.length < 2) {
+    g.fillStyle = '#6f642c'; g.font = '9px ui-monospace,monospace'; g.textAlign = 'center';
+    g.fillText('warming up...', W / 2, H / 2); return;
+  }
+  const start = S.paper.start;
+  const vals = d.map(([t, e]) => ({ t, pct: (e / start - 1) * 100 }));
+  const pad = { l: 40, r: 8, t: 10, b: 18 };
+  const xs = i => pad.l + (W - pad.l - pad.r) * i / (vals.length - 1);
+  let lo = Math.min(0, ...vals.map(v => v.pct)), hi = Math.max(0, ...vals.map(v => v.pct));
+  const span = (hi - lo) || 1; lo -= span * 0.10; hi += span * 0.10;
+  const ys = v => pad.t + (H - pad.t - pad.b) * (1 - (v - lo) / (hi - lo));
+
+  g.fillStyle = 'rgba(255,212,0,.03)';
+  g.fillRect(pad.l, pad.t, W - pad.l - pad.r, H - pad.t - pad.b);
+  g.font = '7px ui-monospace,monospace'; g.textAlign = 'right';
+  for (let k = 0; k <= 3; k++) {
+    const v = lo + (hi - lo) * k / 3, y = ys(v);
+    g.strokeStyle = 'rgba(255,212,0,.07)';
+    g.beginPath(); g.moveTo(pad.l, y); g.lineTo(W - pad.r, y); g.stroke();
+    g.fillStyle = '#6f642c'; g.fillText(v.toFixed(1) + '%', pad.l - 4, y + 3);
+  }
+  g.strokeStyle = 'rgba(255,212,0,.28)'; g.setLineDash([3, 3]);
+  g.beginPath(); g.moveTo(pad.l, ys(0)); g.lineTo(W - pad.r, ys(0)); g.stroke(); g.setLineDash([]);
+
+  g.beginPath();
+  vals.forEach((p, i) => i ? g.lineTo(xs(i), ys(p.pct)) : g.moveTo(xs(i), ys(p.pct)));
+  g.strokeStyle = '#ffd400'; g.lineWidth = 1.3;
+  g.shadowColor = 'rgba(255,212,0,.5)'; g.shadowBlur = 5; g.stroke(); g.shadowBlur = 0;
+
+  const last = vals[vals.length - 1];
+  g.fillStyle = '#fff8d6';
+  g.beginPath(); g.arc(xs(vals.length - 1), ys(last.pct), 2.6, 0, Math.PI * 2); g.fill();
+  g.textAlign = 'left';
+  g.fillStyle = last.pct >= 0 ? '#ff6a6a' : '#4be39a';
+  g.fillText(fmtPct(last.pct), Math.min(W - 46, xs(vals.length - 1) + 5), ys(last.pct) - 4);
+
+  g.fillStyle = '#6f642c'; g.textAlign = 'center';
+  [0, Math.floor(vals.length / 2), vals.length - 1].forEach(i => {
+    g.fillText(String(vals[i].t).slice(5), xs(i), H - 5);
+  });
+  g.textAlign = 'left';
+}
+
+function render() {
+  if (!S) return;
+  if (!selected) selected = (S.paper.holding) ||
+    (S.etfs[0] && S.etfs[0].sym) || null;
+  renderHeader();
+  renderTabs();
+  renderTape();
+  renderLogs();
+  renderSel();
+  renderGate();
+  renderBadges();
+  $('eqSub').textContent = `楼${fmtN(S.paper.equity, 0)} 路 ${fmtPct(S.paper.pnl_pct)} 路 ${S.curve.length} sessions`;
+  const replay = S.paper.mode === 'replay';
+  $('btnPlay').style.display = replay ? 'none' : 'inline-block';
+  $('btnStop').style.display = replay ? 'inline-block' : 'none';
+  drawEq();
+}
+
+function ticker() {
+  const items = [
+    'PAPER ONLY 路 NO KEYS 路 NO ORDERS',
+    'T+1 SETTLEMENT 路 100-SHARE LOTS',
+    'COMMISSION 2.5 BP 路 MIN 楼5',
+    'ETF STAMP DUTY 0%',
+    'SLIPPAGE 5 BP',
+    '20D MOMENTUM 路 MA20 FILTER 路 TOP 1 OR CASH',
+    'DATA SINA QUOTES + TENCENT BARS',
+    '绾㈡定缁胯穼',
+  ];
+  const line = items.map(x => `<span>${x}</span>`).join('');
+  $('ticker').innerHTML = line + line;
+}
+
+async function load(refresh) {
+  const r = await fetch('/api/snapshot' + (refresh ? '?refresh=1' : ''));
+  S = await r.json();
+  render();
+  ticker();
+}
+
+let liveTimer = null;
+async function loopLive() {
+  try {
+    const r = await fetch('/api/live');
+    S = await r.json();
+    render();
+  } catch (e) { /* server restarting */ }
+  const fast = S && S.paper && S.paper.mode === 'replay' && S.paper.playing;
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(loopLive, fast ? 130 : 5000);
+}
+
+$('btnPlay').onclick = async () => {
+  const b = $('btnPlay');
+  b.disabled = true; b.textContent = 'BUILDING...';
+  try { await fetch('/api/play', { method: 'POST' }); } catch (e) { /* ignore */ }
+  b.textContent = 'PLAY 220D'; b.disabled = false;
+  await loopLive();
+};
+$('btnStop').onclick = async () => {
+  try { await fetch('/api/play/stop', { method: 'POST' }); } catch (e) { /* ignore */ }
+  await loopLive();
+};
+$('btnRefresh').onclick = async () => {
+  const b = $('btnRefresh');
+  b.disabled = true; b.textContent = 'REFRESHING...';
+  try {
+    await fetch('/api/play/stop', { method: 'POST' });
+    await fetch('/api/refresh', { method: 'POST' });
+  } catch (e) { /* ignore */ }
+  b.textContent = 'REFRESH'; b.disabled = false;
+  await loopLive();
+};
+
+setInterval(() => { $('clock').textContent = cnNow(); }, 1000);
+$('clock').textContent = cnNow();
+requestAnimationFrame(drawNet);
+load(false).catch(e => { $('logRows').textContent = 'dashboard error: ' + e; });
+loopLive();
+</script>
+</body>
+</html>
+````
+
+### `README.md`
+
+````markdown
+# A-SHARE ENGINE 鈥  China A-share paper monitor
+
+The same gold ALPHA ENGINE dashboard, adapted to China A-shares: live Sina
+quotes, Tencent daily bars, a 6-ETF momentum-rotation paper account with A-share
+rules, and a fast replay.
+
+Paper only. No key, no order signing, no money moves.
+
+Full build log: [BUILD.md](BUILD.md).
+
+```bash
+python3 market.py      # data sanity check
+python3 paper.py       # paper result in the terminal
+python3 server.py      # dashboard -> http://127.0.0.1:8422
+```
+
+## What it monitors
+
+| Layer | Source | Notes |
+|---|---|---|
+| Indices | Sina `hq.sinajs.cn` | SH COMP, SZ COMP, CHINEXT, CSI 300, STAR 50, CSI 500 |
+| ETFS | Sina quotes + Tencent `fqkline` | 510300, 510500, 159915, 588000, 512880, 518880 |
+| Daily bars | Tencent (`day`/`qfqday`) | 320 sessions, cached 30 min |
+| Session clock | Asia/Shanghai | 09:30鈥 11:30, 13:00鈥 15:00, Mon鈥揊ri |
+
+## The paper strategy
+
+At each daily close:
+
+1. 20-day momentum for each ETF.
+2. Eligible if momentum > 0 **and** close > 20-day MA.
+3. Target = the strongest eligible ETF, otherwise cash.
+4. Execute at the **next day's open** (so T+1 is respected).
+5. 100-share lots, 2.5 bp commission (min 楼5), 5 bp slippage, no stamp duty
+   (A-share ETFs are exempt), no shorting, no leverage.
+
+Starting capital is 楼500,000. The page marks the account with live quotes
+between closes; the strategy signal only changes after a completed session.
+
+## Dashboard
+
+- **Tape** 鈥  six indices and six ETFs with day change, 60-session sparkline, 20-day momentum, rank and held units.
+- **Sector Rotation Network** 鈥  the six ETFs around the A-share core; gold = held, red = eligible, dim = below MA20. Click a node to inspect it.
+- **Paper equity** 鈥  the 220-session rotation curve, with **PLAY 220D** replaying the real trades at ~8 days/sec and **STOP** returning to the live account.
+- **Execution log** 鈥  every paper BUY/SELL with date, price, units and realized P&L.
+- **Risk gate** 鈥  T+1 lock, 1-position cap, 0脳 leverage, 100-share lot, drawdown limit.
+- **绾㈡定缁胯穼** 鈥  red means up, green means down, following A-share convention.
+
+## Current paper snapshot (Dec 2026)
+
+```
+equity 楼457,670  pnl -楼42,329 (-8.47%)  max dd 23.57%
+57 fills 路 28 round trips 路 win 32.1% 路 holding STAR50
+```
+
+The paper account **breaches the 20% drawdown gate**; the dashboard shows that
+in red. This is a monitor, not a recommendation. The rotation strategy is a
+simple, transparent baseline; the gate exists to say when it is not good enough.
+
+## Deliberately not replicated / not claimed
+
+- **No live orders.** Adding a broker key and order signing is a separate,
+  irreversible step. This page never sends an order.
+- **No full-market breadth.** Eastmoney's all-A snapshot is blocked from this
+  host, so breadth is the six-index / six-ETF watchlist, not 5,000 stocks.
+- **No holiday calendar.** Session logic is weekday + hours. On a holiday the
+  quotes simply stay at the last close and the page shows `CLOSED`.
+- **No intraday rebalance.** The signal is a daily close; intraday prices only
+  mark the existing position. That is deliberate (T+1, lower turnover).
+- **Data can be delayed.** Sina/Tencent public endpoints are not an exchange
+  feed; do not use this for execution decisions.
+- **Past paper results are not predictive.** The 220-day replay is one sample
+  and the strategy is selected by nothing but common sense.
+
+## Files
+
+```
+market.py     Sina quotes, Tencent daily bars, session clock
+paper.py      momentum rotation, T+1/lots/fees, 220-day replay frames
+server.py     stdlib HTTP server: /api/snapshot, /api/live, /api/play
+index.html    gold A-SHARE ENGINE dashboard (canvas, no build step)
+data/         cached daily bars
+```
+````
+
+### `.gitignore`
+
+````text
+data/
+runs/
+__pycache__/
+*.pyc
+````
+
+## Rebuild on a fresh machine with another model
+
+This section, together with the source above, is enough to rebuild this project
+without access to the original repository. The source blocks are authoritative.
+
+### 1. Prerequisites
+
+- Linux or macOS (built on Ubuntu 24.04). Windows works.
+- Python 3.10+ (built with 3.12). Standard library only; no pip installs.
+- `tzdata` on minimal Linux, so `ZoneInfo("Asia/Shanghai")` resolves. Ubuntu
+  desktop already includes it.
+
+- Outbound HTTPS to `hq.sinajs.cn` and `web.ifzq.gtimg.cn`.
+- A modern browser with canvas support.
+- Optional: `curl` for the API checks.
+- Optional: Playwright + Chrome for visual checks.
+
+Do **not** use Eastmoney from this host. It returned `rc: 102` and empty data;
+AkShare's Eastmoney snapshot was also disconnected. Sina + Tencent are the
+working pair.
+
+### 2. File tree
+
+```
+ashare_alpha/
+  market.py
+  paper.py
+  server.py
+  index.html
+  README.md
+  .gitignore
+  data/        created at runtime
+```
+
+```bash
+mkdir -p ashare_alpha/data
+```
+
+### 2b. Unpack the source automatically (optional)
+
+Save this as `unpack.py` next to `BUILD.md` and run `python3 unpack.py`. It reads
+the four-backtick blocks in the Complete source section and writes every file
+with its directory structure. It refuses to guess: only `### `path`` headings
+followed by a four-backtick fence are written.
+
+```python
+from pathlib import Path
+
+text = Path("BUILD.md").read_text()
+lines = text.splitlines()
+start = next(i for i, l in enumerate(lines) if l.startswith("## Complete source"))
+i, n = start, 0
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("### `") and line.endswith("`"):
+        rel = line[5:-1]
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and lines[j].startswith("````"):
+            k, body = j + 1, []
+            while k < len(lines) and lines[k] != "````":
+                body.append(lines[k])
+                k += 1
+            p = Path(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("\n".join(body) + "\n")
+            n += 1
+            i = k + 1
+            continue
+    i += 1
+print("wrote", n, "files")
+```
+
+Then compare the files with the Source manifest hashes.
+
+### 3. Probe the data before writing code
+
+Sina quotes (GBK, requires Referer):
+
+```bash
+python3 - <<'PY'
+import urllib.request
+req = urllib.request.Request(
+    "https://hq.sinajs.cn/list=sh000001,sh510300",
+    headers={"Referer": "https://finance.sina.com.cn",
+             "User-Agent": "Mozilla/5.0"})
+text = urllib.request.urlopen(req, timeout=15).read().decode("gbk", "replace")
+print(text[:400])
+PY
+```
+
+Expected: `var hq_str_sh000001="涓婅瘉鎸囨暟,...` and an ETF line.
+
+Tencent daily bars:
+
+```bash
+python3 - <<'PY'
+import json, urllib.request
+url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+       "param=sh000001,day,,,10,qfq")
+raw = json.load(urllib.request.urlopen(url, timeout=15))
+d = raw["data"]["sh000001"]
+rows = d.get("qfqday") or d.get("day") or []
+print("rows", len(rows), "last", rows[-1] if rows else None)
+PY
+```
+
+Expected: a list of `[date, open, close, high, low, volume]` rows. If either probe
+fails, stop; do not hardcode quotes.
+
+### 4. Write the files
+
+1. `market.py`
+2. `paper.py`
+3. `server.py`
+4. `index.html`
+5. `README.md`
+6. `.gitignore`
+
+### 5. Run the data and paper checks
+
+```bash
+cd ashare_alpha
+python3 market.py
+python3 paper.py
+```
+
+`market.py` must print a session line and 12 rows (6 indices + 6 ETFs).
+`paper.py` must print:
+
+```
+equity ... pnl ... dd ... fills ... win ... %
+holding <sym> target <sym>
+... 6 ranked ETFs
+frames 220 curve 220
+```
+
+The exact equity and momentum depend on the data date. The structure must match.
+
+### 6. Start the server
+
+```bash
+ASHARE_PORT=8422 python3 server.py
+# background:
+# setsid nohup python3 -u server.py > /tmp/ashare.log 2>&1 < /dev/null &
+```
+
+### 7. Acceptance tests
+
+Snapshot shape:
+
+```bash
+curl -s http://127.0.0.1:8422/api/snapshot | python3 - <<'PY'
+import json, sys
+s = json.load(sys.stdin)
+print(sorted(s))
+print("session", s["session"])
+print("indices", len(s["indices"]), [r["label"] for r in s["indices"]])
+print("etfs", len(s["etfs"]), [e["label"] for e in s["etfs"]])
+print("paper", s["paper"]["equity"], s["paper"]["pnl"], s["paper"]["dd_pct"])
+print("curve", len(s["curve"]), s["curve"][0], s["curve"][-1])
+print("frames in memory (not in payload)", "frames" in s["paper"])
+PY
+```
+
+Required:
+
+- 6 indices, 6 ETFs, `curve` length 220 for the default replay.
+- `paper.params` exists with `lookback, lot, commission, min_commission, slip,
+  stamp_duty`.
+- `breadth` exists with `up, down, above, total, avg`.
+- `session.label` is one of `OPEN, PRE-OPEN, LUNCH, CLOSED`.
+- For live, `paper.positions` is marked with quotes and `tape` contains 6 ETFs.
+
+Live endpoint:
+
+```bash
+curl -s http://127.0.0.1:8422/api/live   | python3 -c "import json,sys; s=json.load(sys.stdin); print(s['session']['label'], s['paper']['equity'], len(s['etfs']))"
+```
+
+Replay:
+
+```bash
+curl -s -X POST http://127.0.0.1:8422/api/play   | python3 -c "import json,sys; s=json.load(sys.stdin); print(s['paper']['mode'], s['paper']['progress'])"
+sleep 3
+curl -s http://127.0.0.1:8422/api/live   | python3 -c "import json,sys; s=json.load(sys.stdin); print(s['paper']['mode'], s['paper']['progress'], s['paper']['equity'])"
+curl -s -X POST http://127.0.0.1:8422/api/play/stop >/dev/null
+```
+
+Browser:
+
+1. Open `http://127.0.0.1:8422/`.
+2. Six ETF tabs, six index rows, six ETF rows, a non-blank network.
+3. `PLAY 220D` must show `REPLAY n%`, historical indices matching the replay
+   date, moving equity, and fills. `STOP` returns to the live account.
+4. `REFRESH` must rebuild the paper account after a close.
+5. Red must mean up and green must mean down.
+6. The session pill must show `OPEN`/`CLOSED`/`REPLAY` correctly.
+7. No uncaught console errors.
+
+### 8. Source manifest
+
+| File | Lines | SHA-256 |
+|---|---:|---|
+| `market.py` | 186 | `5d81c1bef68b3833f64698e6ba0b0946142724d216baf9b72fd4c0065aeaca45` |
+| `paper.py` | 255 | `dfd654f09ce248da25796e1f39673e906a0ea123cc7ed9dc9314b3785575a589` |
+| `server.py` | 231 | `1b8e63030d83448f833186bc7174bc9d908664df0a67a94bd9f5fe7d3353fb1c` |
+| `index.html` | 730 | `3f53d625ce6e929dee5245bba90ba5836bab0cf478005e3b03049a28edf266c2` |
+| `README.md` | 83 | `868abe9946291141e4be1283c02a634b060274fc0a1a37e6c7f536f20f67060e` |
+| `.gitignore` | 4 | `c5111bb304a32a9187a09351cd3b7023f87d099cd7ab28a25957d65d55fd88db` |
+
+Hashes are of the embedded content, normalized to one trailing newline.
+
+### 9. Environment quirks and troubleshooting
+
+- **Firewall.** The server binds `0.0.0.0`. If the host runs ufw/firewalld, allow
+  8422/tcp or set `ASHARE_HOST=127.0.0.1` to keep it local.
+- **GBK.** Sina quotes are GBK, not UTF-8. Decode with `"gbk"`.
+- **Referer.** Sina rejects requests without
+  `Referer: https://finance.sina.com.cn`.
+- **Tencent row order.** The daily row is `date, open, close, high, low, volume`
+  鈥  close is field 3, not field 2. Do not swap them.
+- **Session clock.** Use `Asia/Shanghai`. The host clock may be UTC.
+- **Intraday lookahead.** Tencent can return today's partial bar while the market
+  is open. `server.base()` removes today's bar unless the session is `CLOSED`.
+  Do not remove that guard.
+- **No holiday calendar.** Weekdays + hours only. On a holiday the page shows the
+  last close and `CLOSED`.
+- **Red/green.** A-share convention: red is up, green is down. This is not the
+  Western convention.
+- **T+1.** Signals at the close, execution at the next open. Do not fill at the
+  signal close.
+- **ETF costs.** 2.5 bp commission, 楼5 minimum, 5 bp slippage, 0% stamp duty for
+  ETFs. A stock strategy would need stamp duty and price limits.
+- **Data is delayed.** Sina/Tencent are not exchange execution feeds.
+- **Numbers vary.** The paper equity, drawdown and win rate depend on the data
+  window. Do not tune the source to reproduce a number.
+- **Drawdown breach is real.** The build snapshot had a 23.57% drawdown against
+  a 20% gate. The UI must show that, not hide it.
+
+### 10. Ready-to-paste prompt for Gemini
+
+```text
+You are rebuilding the "China A-share ALPHA ENGINE" paper monitor from a single
+self-contained Markdown document. The Complete source section is authoritative.
+
+Rules:
+1. Create the directory tree exactly as listed.
+2. Write every file exactly as shown. Preserve paths, indentation, comments,
+   constants and the red-up/green-down convention.
+3. Use only the standard library. No pip installs.
+4. Do not use Eastmoney; it is blocked from this host. Use Sina quotes and
+   Tencent daily bars.
+5. Run the data probes before writing code. If Sina or Tencent is unreachable,
+   stop and report the failing URL. Do not hardcode quotes.
+6. Run the acceptance checks. Verify 6 indices, 6 ETFs, 220 curve points, a
+   non-blank canvas, working PLAY/STOP/REFRESH, and no JS errors.
+7. Do not add broker keys, live orders, shorting, leverage, or a holiday
+   calendar that is not implemented.
+8. Do not tune the paper strategy to make the result look better. Show the
+   drawdown breach.
+9. Exact PnL and momentum depend on the data date. Verify structures and
+   invariants, not the exact numbers.
+10. Finish with a checklist: files created, commands run, outputs, deviations.
+
+Start by reading the whole document, then build the file tree.
+```
+
+### 11. What not to do
+
+- Do not substitute Eastmoney/AkShare for the working Sina/Tencent pair on this
+  host.
+- Do not use today's partial daily bar as a completed close.
+- Do not fill at the signal close; A-shares are T+1.
+- Do not add shorting or leverage.
+- Do not hide the drawdown breach.
+- Do not replace the single HTML file with a framework build step.
+- Do not add live trading.
+- Do not fabricate quotes or historical bars.
+
+---
